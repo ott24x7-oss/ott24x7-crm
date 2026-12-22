@@ -47,6 +47,7 @@ const DEMO_GROUPS = [
   const fake = {
     executeJavaScript(expr) {
       expr = String(expr || '');
+      if (expr.includes("s:'load',me:null")) return Promise.resolve({ s: 'connected', me: '919812345678', leads: [], incoming: [], cmds: [], acts: [], owners: [], hooked: true });
       if (expr.includes('isAuthenticated')) return Promise.resolve(true);
       if (expr.includes('__ott_gb_fetch')) return Promise.resolve(DEMO_GROUPS);
       if (expr.includes('sendTextMessage') || expr.includes('sendFileMessage')) return new Promise((r) => setTimeout(() => r({ ok: Math.random() > 0.08 }), 300));
