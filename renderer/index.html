@@ -23,12 +23,6 @@
     </div>
   </section>
 
-  <!-- FREE-TRIAL BANNER (shown inside the app while on trial) -->
-  <div id="trialBanner" class="trial-banner hidden">
-    <span>Free trial — <b id="trialDays">7 days</b> left</span>
-    <button id="trialBuyBtn" class="tb-buy">Buy license</button>
-  </div>
-
   <!-- PLANS (opened from the licence gate; filled from the licence server's live shop cards) -->
   <section id="productCardSection" class="product-card-section hidden" role="dialog" aria-modal="true" aria-labelledby="plansTitle">
     <div class="product-card-container">
@@ -47,28 +41,39 @@
   <section id="app" class="app hidden">
     <header class="topbar">
       <div class="brand"><img src="../assets/logo-mark.png" alt="" /><span>WA<b>-CRM</b></span></div>
+      <nav class="tabs" id="tabs" aria-label="WhatsApp accounts"></nav>
       <div class="top-center">
-        <button id="addAccountTop" class="acct-btn" title="Add a WhatsApp account">＋ Accounts</button>
+        <button id="addAccountTop" class="acct-btn" title="Add a WhatsApp account">＋ Account</button>
       </div>
       <div class="top-right">
-        <span class="lic-pill">Licensed</span>
+        <!-- Trial countdown (shown only while on trial) -->
+        <div id="trialBanner" class="trial-banner hidden" role="status">
+          <span>Trial · <b id="trialDays">7 days</b> left</span>
+          <button id="trialBuyBtn" class="tb-buy" type="button">Upgrade</button>
+        </div>
+        <button id="cmdkBtn" class="cmdk-btn" type="button" title="Search features (Ctrl+K)" aria-label="Search features">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span>Search</span><kbd>Ctrl K</kbd>
+        </button>
+        <span class="lic-pill" tabindex="0" role="button" title="Licence details" aria-label="Licence details">Licensed</span>
         <!-- Filled from app.getVersion() at boot. It used to be a hardcoded string, so it
              read v0.30.0 on every build after 0.30.0 and made updates look like they had
              not installed. -->
-        <span class="ver" id="verBadge" title="Software version and updates">—</span>
+        <span class="ver" id="verBadge" title="Software version and updates" tabindex="0" role="button">—</span>
         <button id="soundBtn" class="icon-btn" type="button" title="Message sound" aria-label="Message sound" aria-pressed="true">
           <svg id="soundIcon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M16 9a5 5 0 0 1 0 6M19 7a8 8 0 0 1 0 10"/></svg>
         </button>
-        <button id="themeBtn" class="icon-btn" title="Change colour theme" aria-label="Change colour theme">
+        <button id="themeBtn" class="icon-btn" type="button" title="Colour theme" aria-label="Colour theme">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1.2"/><circle cx="17.5" cy="10.5" r="1.2"/><circle cx="8.5" cy="7.5" r="1.2"/><circle cx="6.5" cy="12.5" r="1.2"/><path d="M12 2a10 10 0 1 0 0 20 2 2 0 0 0 1.6-3.2 2 2 0 0 1 1.6-3.2h1.9A5 5 0 0 0 22 10.6C22 5.9 17.5 2 12 2z"/></svg>
         </button>
-        <button id="deactivateBtn" class="icon-btn" title="Deactivate this device" aria-label="Deactivate this device">⏻</button>
+        <button id="deactivateBtn" class="icon-btn" type="button" title="Deactivate this device" aria-label="Deactivate this device">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
+        </button>
       </div>
     </header>
 
-    <nav class="tabs" id="tabs" aria-label="WhatsApp accounts"></nav>
-
     <div class="body">
+      <aside class="rail" id="rail" aria-label="Features"></aside>
       <div class="wa-stage" id="waStage">
         <div class="wa-empty" id="waEmpty">
           <img src="../assets/logo-mark.png" alt="" />
@@ -77,18 +82,20 @@
           <button id="addFirst" class="btn primary">＋ Add WhatsApp account</button>
         </div>
       </div>
-      <aside class="rail" id="rail" aria-label="Features"></aside>
-    </div>
 
-    <div class="panel-scrim hidden" id="panelScrim"></div>
-    <section class="feature-panel hidden" id="featurePanel" role="dialog" aria-modal="true">
-      <header class="fp-head"><h3 id="fpTitle">Feature</h3><button id="fpClose" class="icon-btn" aria-label="Close">✕</button></header>
-      <div class="fp-body" id="fpBody"></div>
-    </section>
+      <!-- Feature drawer: non-modal, docked right, never dims WhatsApp. -->
+      <div class="panel-scrim hidden" id="panelScrim"></div>
+      <section class="feature-panel hidden" id="featurePanel" role="region" aria-labelledby="fpTitle">
+        <div class="fp-resize" id="fpResize" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabindex="0"></div>
+        <header class="fp-head"><h3 id="fpTitle">Feature</h3><span class="fp-acc" id="fpAcc"></span><button id="fpClose" class="icon-btn" type="button" aria-label="Close panel (Esc)" title="Close (Esc)">✕</button></header>
+        <div class="fp-body" id="fpBody"></div>
+      </section>
+    </div>
   </section>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="app.js"></script>
   <script src="theme.js"></script>
+  <script src="shell.js"></script>
 </body>
 </html>

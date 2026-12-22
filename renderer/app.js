@@ -1,7 +1,10 @@
 // ================= helpers =================
 const $ = (s, r = document) => r.querySelector(s);
 const el = (t, p = {}, ...kids) => {
-  const n = Object.assign(document.createElement(t), p);
+  const props = {}, attrs = [];
+  for (const k in p) (k.includes('-') ? attrs.push([k, p[k]]) : (props[k] = p[k]));
+  const n = Object.assign(document.createElement(t), props);
+  for (const [k, v] of attrs) if (v != null && v !== false) n.setAttribute(k, v === true ? '' : String(v));
   for (const [k, v] of Object.entries(p.style || {})) k.startsWith('--') ? n.style.setProperty(k, v) : (n.style[k] = v);
   for (const c of kids) if (c != null) n.append(c.nodeType ? c : document.createTextNode(c));
   return n;
@@ -68,6 +71,7 @@ const IC = {
 };
 
 const FEATURES = [
+  { id: 'home', name: 'Home', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></svg>', impl: true },
   { id: 'chatfilters', name: 'Chat Filters', icon: IC.chats, impl: true, sub: [['all', 'All'], ['unread', 'Unread'], ['groups', 'Groups'], ['chats', 'Chats'], ['contacts', 'Contacts'], ['noncontacts', 'Non-contacts']] },
   { id: 'leads', name: 'Lead Manager', icon: IC.lead, impl: true },
   { id: 'invoice', name: 'Invoice', icon: IC.invoice, impl: true },
@@ -95,6 +99,13 @@ const FEATURES = [
   { id: 'books', name: 'Sales & Expenses', icon: IC.rocket, impl: true },
   { id: 'notes', name: 'Chat Notes', icon: IC.pen, impl: true },
   { id: 'backup', name: 'Backup & Restore', icon: IC.save, impl: true },
+];
+// Sidebar grouping (owner's review): the four jobs a shop owner actually does.
+// Anything not listed here falls into Tools, so a new feature can never go missing.
+const RAIL_GROUPS = [
+  ['sell', 'Sell', ['broadcast', 'gbroadcast', 'autopost', 'status']],
+  ['reply', 'Reply', ['autoreply', 'quick', 'schedule', 'reminder']],
+  ['manage', 'Manage', ['leads', 'deals', 'invoice', 'notes']],
 ];
 
 // ================= boot / license =================
@@ -214,7 +225,7 @@ window.addEventListener('DOMContentLoaded', () => {
   // The stylesheet's :root fallbacks are the old dark chrome; the licence gate renders
   // before enterApp applies the saved palette, so without this the first screen flashes
   // dark and then snaps light. Theme first, everything else after.
-  try { applyTheme(store.get('ott_theme', 'graphite'), false); } catch (e) {}
+  try { applyTheme(store.get('ott_theme', 'midnight'), false); } catch (e) {}
   const v = document.querySelector('.ver');
   if (v) {
     v.style.cursor = 'pointer';
@@ -396,6 +407,7 @@ function setVersionStatus(text, bad) {
   _verPop.status.style.margin = '8px 0 0';
 }
 function showVersionUpdate(version, manual) {
+  try { const vb = document.getElementById('verBadge'); if (vb) { vb.classList.add('has-update'); vb.title = 'Update available — v' + (version || ''); } } catch (_) {}
   closeVersionPopup();
   showUpdatePopup(version, manual);
 }
@@ -562,7 +574,7 @@ const partOf = (id) => `persist:wa-${id}`;
 
 async function enterApp() {
   $('#gate').classList.add('hidden'); $('#app').classList.remove('hidden');
-  try { applyTheme(store.get('ott_theme', 'graphite'), false); } catch (e) {}
+  try { applyTheme(store.get('ott_theme', 'midnight'), false); } catch (e) {}
   updateTrialBanner();
   await restorePersisted();
   paintSoundBtn();
@@ -585,7 +597,7 @@ async function enterApp() {
   });
   const licPill = document.querySelector('.lic-pill');
   if (licPill) { licPill.style.cursor = 'pointer'; licPill.title = 'Licence details'; licPill.onclick = showLicenceInfo; }
-  makeDraggable($('#featurePanel'), $('#featurePanel .fp-head'));
+  initDrawer();
 
   accounts = store.get('ott_accounts', []);
   accounts.forEach(createWebview);
@@ -597,6 +609,8 @@ async function enterApp() {
   startScheduler();
   // Trigger an update check now that the app is loaded (listeners are attached at script load).
   try { ott.checkUpdate && ott.checkUpdate(); } catch (_) {}
+  // Home dashboard is the landing view (owner's review #4).
+  try { const h = FEATURES.find((x) => x.id === 'home'); if (h) openFeature(h); } catch (_) {}
 }
 
 async function addAccount() {
@@ -653,6 +667,7 @@ function switchAccount(id) {
     w.classList.toggle('is-active', w.dataset.acc === id);
   });
   renderTabs();
+  try { refreshRailBadges(); if (openFeatureId === 'home') refreshPanel('home'); } catch (_) {}
 }
 function activeWv() { return activeId ? document.querySelector(`webview[data-acc="${activeId}"]`) : null; }
 async function waExec(expr) { const w = activeWv(); if (!w) throw new Error('No active account'); return w.executeJavaScript(expr); }
@@ -701,8 +716,9 @@ async function renameAccount(a) {
 function renderTabs() {
   const tabs = $('#tabs'); tabs.innerHTML = '';
   accounts.forEach(a => {
-    const t = el('div', { className: 'tab' + (a.id === activeId ? ' active' : '') + (statusMap[a.id] === 'connected' ? ' on' : ''), title: 'Double-click to rename', ondblclick: (e) => { e.stopPropagation(); renameAccount(a); }, onclick: () => switchAccount(a.id) },
-      el('span', { className: 'st', title: 'Double-click to rename' }), a.name,
+    const num = accNumber(a.id);
+    const t = el('div', { className: 'tab' + (a.id === activeId ? ' active' : '') + (statusMap[a.id] === 'connected' ? ' on' : ''), role: 'button', tabIndex: 0, title: a.name + (num ? ' · ' + num : '') + ' — double-click to rename', ondblclick: (e) => { e.stopPropagation(); renameAccount(a); }, onclick: () => switchAccount(a.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchAccount(a.id); } } },
+      el('span', { className: 'st', 'aria-hidden': 'true' }), el('span', { className: 'tab-name' }, a.name), num ? el('span', { className: 'tab-num' }, num) : null,
       el('span', { className: 'x', title: 'Close', onclick: (e) => { e.stopPropagation(); closeAccount(a.id); } }, '✕'));
     tabs.append(t);
   });
@@ -711,6 +727,11 @@ function renderTabs() {
 
 // per-account status
 const statusMap = {};
+// Each account's own WhatsApp number, as reported by the poll. UI only — never persisted
+// into any data format; it is shown so the owner always knows which number is sending.
+const meMap = {};
+function accNumber(id) { const m = meMap[id]; return m ? '+' + String(m).replace(/\D/g, '') : ''; }
+function accLabel(id) { const a = accounts.find((x) => x.id === id); if (!a) return ''; const n = accNumber(id); return a.name + (n ? ' · ' + n : ''); }
 const hookMap = {};
 // ONE round-trip per tick: connection status + all three in-page queues.
 // (Was two separate executeJavaScript IPC calls every 2.5s.)
@@ -758,6 +779,7 @@ async function pollTick() {
       const { acc, info } = r;
 
       if (statusMap[acc] !== info.s) { statusMap[acc] = info.s; statusChanged = true; }
+      if (info.me && meMap[acc] !== info.me) { meMap[acc] = info.me; statusChanged = true; }
       // Whether this account is actually listening for new messages. Not knowing this
       // is what made a silently-missing hook impossible to spot from the outside.
       hookMap[acc] = !!info.hooked;
@@ -778,31 +800,114 @@ async function pollTick() {
 
 // ================= feature rail + panel =================
 let pendingChatFilter = null;
+function railGroupOf(id) {
+  for (const [gid, , ids] of RAIL_GROUPS) if (ids.includes(id)) return gid;
+  return 'tools';
+}
+function railPins() { return store.get('ott_ui_pins', []).filter((id) => FEATURES.some((f) => f.id === id)); }
+function togglePin(id) {
+  const p = railPins(); const i = p.indexOf(id);
+  if (i >= 0) p.splice(i, 1); else p.push(id);
+  store.set('ott_ui_pins', p); renderRail();
+  toast(i >= 0 ? 'Removed from pinned' : 'Pinned to the top');
+}
+// Live badges: bot running on this account, pending scheduled jobs.
+function railBadge(id) {
+  if (id === 'autoreply' && activeId && store.get(`ott_ar_${activeId}`, {}).on) return el('span', { className: 'rail-dot', title: 'Bot is ON', 'aria-label': 'Bot is on' });
+  if (id === 'schedule') {
+    const n = store.get('ott_schedule', []).filter((j) => j.status === 'pending' && (!activeId || j.accId === activeId)).length;
+    if (n) return el('span', { className: 'rail-count', title: n + ' scheduled' }, String(n));
+  }
+  return null;
+}
+function refreshRailBadges() {
+  document.querySelectorAll('#rail .rail-item[data-fid]').forEach((it) => {
+    it.querySelectorAll('.rail-dot,.rail-count').forEach((x) => x.remove());
+    const bd = railBadge(it.dataset.fid);
+    if (bd) it.querySelector('.rail-label')?.after(bd);
+  });
+}
+function railItem(f, opts = {}) {
+  const label = el('span', { className: 'rail-label' }, f.name);
+  if (f.sub) {
+    const sub = el('div', { className: 'rail-sub hidden', id: 'rail-sub-' + f.id });
+    f.sub.forEach(([v, n]) => sub.append(el('button', { type: 'button', className: 'rail-subitem', onclick: () => { if (v === 'label') openFeature(f); else chatFilter(v); } }, n)));
+    const item = el('button', { type: 'button', className: 'rail-item', 'aria-expanded': 'false', 'aria-controls': 'rail-sub-' + f.id, 'data-tip': f.name,
+      onclick: () => {
+        if (document.body.classList.contains('rail-collapsed')) { setRailCollapsed(false); }
+        const open = sub.classList.toggle('hidden'); item.setAttribute('aria-expanded', open ? 'false' : 'true');
+      } },
+      svg(f.icon), label, el('span', { className: 'caret', 'aria-hidden': 'true' }, '▾'));
+    item.dataset.fid = f.id;
+    return [item, sub];
+  }
+  const pinned = railPins().includes(f.id);
+  const item = el('button', { type: 'button', className: 'rail-item' + (openFeatureId === f.id ? ' active' : ''), 'data-tip': f.name, onclick: () => openFeature(f),
+    oncontextmenu: (e) => { if (f.id === 'home') return; e.preventDefault(); togglePin(f.id); } }, svg(f.icon), label);
+  item.dataset.fid = f.id;
+  const bd = railBadge(f.id); if (bd) item.append(bd);
+  if (f.id !== 'home' && !opts.noPin) {
+    item.append(el('span', { className: 'rail-pin' + (pinned ? ' on' : ''), role: 'button', tabIndex: -1, title: pinned ? 'Unpin' : 'Pin to top', 'aria-label': (pinned ? 'Unpin ' : 'Pin ') + f.name,
+      onclick: (e) => { e.stopPropagation(); togglePin(f.id); } }, pinned ? '★' : '☆'));
+  }
+  if (!f.impl) item.append(el('span', { className: 'soon' }, 'soon'));
+  return [item];
+}
+function setRailCollapsed(v) {
+  document.body.classList.toggle('rail-collapsed', !!v);
+  store.set('ott_ui_rail_collapsed', !!v);
+  const b = document.getElementById('railCollapse');
+  if (b) { b.setAttribute('aria-pressed', v ? 'true' : 'false'); b.title = v ? 'Expand sidebar' : 'Collapse sidebar'; }
+}
 function renderRail() {
   const rail = $('#rail'); rail.innerHTML = '';
-  FEATURES.forEach(f => {
-    if (f.divider) { rail.append(el('div', { className: 'rail-divider' }, f.divider)); return; }
-    if (f.sub) {
-      const sub = el('div', { className: 'rail-sub hidden', id: 'rail-sub-' + f.id });
-      f.sub.forEach(([v, n]) => sub.append(el('button', { type: 'button', className: 'rail-subitem', onclick: () => { if (v === 'label') openFeature(f); else chatFilter(v); } }, n)));
-      const item = el('button', { type: 'button', className: 'rail-item', 'aria-expanded': 'false', 'aria-controls': 'rail-sub-' + f.id,
-        onclick: () => { const open = sub.classList.toggle('hidden'); item.setAttribute('aria-expanded', open ? 'false' : 'true'); } },
-        svg(f.icon), f.name, el('span', { className: 'caret', 'aria-hidden': 'true' }, '▾'));
-      item.dataset.fid = f.id;
-      rail.append(item, sub);
+  document.body.classList.toggle('rail-collapsed', !!store.get('ott_ui_rail_collapsed', false));
+  // Search — filters the list as you type; Enter opens the first match.
+  const q = el('input', { type: 'search', className: 'rail-search', placeholder: 'Search features…', 'aria-label': 'Search features' });
+  const head = el('div', { className: 'rail-head' }, q,
+    el('button', { type: 'button', id: 'railCollapse', className: 'icon-btn rail-collapse', 'aria-label': 'Collapse sidebar', 'aria-pressed': 'false', title: 'Collapse sidebar',
+      onclick: () => setRailCollapsed(!document.body.classList.contains('rail-collapsed')) },
+      svg('<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>')));
+  const list = el('div', { className: 'rail-list' });
+  rail.append(head, list);
+  const byId = (id) => FEATURES.find((f) => f.id === id);
+  const draw = () => {
+    list.innerHTML = '';
+    const term = q.value.trim().toLowerCase();
+    if (term) {
+      const hits = FEATURES.filter((f) => f.id && f.name.toLowerCase().includes(term));
+      if (!hits.length) list.append(el('div', { className: 'rail-none' }, 'No feature matches “' + q.value.trim() + '”'));
+      hits.forEach((f) => list.append(...railItem(f, { noPin: true })));
       return;
     }
-    const item = el('button', { type: 'button', className: 'rail-item', onclick: () => openFeature(f) }, svg(f.icon), f.name);
-    item.dataset.fid = f.id;
-    if (!f.impl) item.append(el('span', { className: 'soon' }, 'soon'));
-    rail.append(item);
-  });
+    list.append(...railItem(byId('home'), { noPin: true }));
+    const pins = railPins();
+    if (pins.length) {
+      list.append(el('div', { className: 'rail-divider' }, '★ Pinned'));
+      pins.forEach((id) => list.append(...railItem(byId(id))));
+    }
+    for (const [gid, gname, ids] of RAIL_GROUPS) {
+      list.append(el('div', { className: 'rail-divider', 'data-group': gid }, gname));
+      ids.forEach((id) => { const f = byId(id); if (f) list.append(...railItem(f)); });
+    }
+    list.append(el('div', { className: 'rail-divider', 'data-group': 'tools' }, 'Tools'));
+    FEATURES.forEach((f) => { if (f.id && f.id !== 'home' && railGroupOf(f.id) === 'tools') list.append(...railItem(f)); });
+  };
+  q.oninput = draw;
+  q.onkeydown = (e) => {
+    if (e.key === 'Enter') { const first = list.querySelector('.rail-item'); if (first) first.click(); }
+    if (e.key === 'Escape' && q.value) { e.stopPropagation(); q.value = ''; draw(); }
+  };
+  draw();
+  setRailCollapsed(document.body.classList.contains('rail-collapsed'));
 }
 let openFeatureId = null;
 let _fpPrevFocus = null;
 // Features that do not touch WhatsApp at all. Backup in particular must work on a fresh
 // machine, before any account has been connected — that is exactly when you restore.
-const NO_ACCOUNT_NEEDED = new Set(['backup']);
+const NO_ACCOUNT_NEEDED = new Set(['backup', 'home']);
+// Big jobs get a large workspace instead of the side drawer.
+const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice']);
 
 function openFeature(f) {
   if (!NO_ACCOUNT_NEEDED.has(f.id) && !activeWv()) return toast('Add a WhatsApp account first', 'err');
@@ -810,43 +915,65 @@ function openFeature(f) {
   const wasHidden = panel.classList.contains('hidden');
   openFeatureId = f.id;
   document.querySelectorAll('.rail-item').forEach(x => x.classList.toggle('active', x.dataset.fid === f.id));
-  const acc = accounts.find(a => a.id === activeId);
-  $('#fpTitle').textContent = f.name + (acc ? ' · ' + acc.name : '');
+  $('#fpTitle').textContent = f.name;
+  const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' ? '' : accLabel(activeId);
   const body = $('#fpBody'); body.innerHTML = '';
+  body.scrollTop = 0;
   (RENDER[f.id] || renderSoon)(body, f);
-  panel.classList.remove('hidden');
-  const scrim = $('#panelScrim');
-  if (scrim) scrim.classList.remove('hidden');
   const wide = WIDE_FEATURES.has(f.id);
   panel.classList.toggle('fp-wide', wide);
-  if (!wasHidden && panel.dataset.wide !== String(wide)) positionWindow(panel);
   panel.dataset.wide = String(wide);
+  panel.dataset.fid = f.id;
+  sizeDrawer();
+  panel.classList.remove('hidden');
   if (wasHidden) {
-    positionWindow(panel);
     _fpPrevFocus = document.activeElement;
-    const closeBtn = $('#fpClose');
-    if (closeBtn) closeBtn.focus();
+    // Focus the first field so typing starts at once; the close button otherwise.
+    const first = body.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,button');
+    try { (first && f.id !== 'home' ? first : $('#fpClose')).focus({ preventScroll: true }); } catch (_) {}
   }
 }
 function closeFeature() {
   openFeatureId = null;
   $('#featurePanel').classList.add('hidden');
-  const scrim = $('#panelScrim');
-  if (scrim) scrim.classList.add('hidden');
   document.querySelectorAll('.rail-item').forEach(x => x.classList.remove('active'));
-  if (_fpPrevFocus && typeof _fpPrevFocus.focus === 'function') {
+  if (_fpPrevFocus && typeof _fpPrevFocus.focus === 'function' && document.contains(_fpPrevFocus)) {
     try { _fpPrevFocus.focus(); } catch (e) {}
   }
   _fpPrevFocus = null;
 }
-const WIDE_FEATURES = new Set(['gbroadcast']);
-function positionWindow(panel) {
+// Drawer width: remembered per kind (side drawer vs workspace), clamped to the window.
+function sizeDrawer() {
+  const panel = $('#featurePanel'); if (!panel) return;
+  const wide = panel.classList.contains('fp-wide');
   const stage = $('#waStage').getBoundingClientRect();
-  // Group Broadcast lays out a label sidebar beside the group list, so it needs the room.
-  const w = Math.min(WIDE_FEATURES.has(openFeatureId) ? 880 : 500, window.innerWidth - 260);
-  panel.style.width = w + 'px';
-  panel.style.left = Math.max(12, stage.left + (stage.width - w) / 2) + 'px';
-  panel.style.top = Math.max(60, stage.top + 22) + 'px';
+  const maxW = Math.max(360, stage.width - 24);
+  const saved = Number(store.get(wide ? 'ott_ui_ws_w' : 'ott_ui_drawer_w', 0)) || 0;
+  const want = saved || (wide ? Math.round(stage.width * 0.9) : 480);
+  panel.style.width = Math.min(maxW, Math.max(wide ? 640 : 400, want)) + 'px';
+}
+function positionWindow() { sizeDrawer(); }
+function initDrawer() {
+  const panel = $('#featurePanel'), grip = $('#fpResize');
+  window.addEventListener('resize', () => { if (!panel.classList.contains('hidden')) sizeDrawer(); });
+  if (!grip) return;
+  let sx = 0, sw = 0, on = false;
+  const key = () => (panel.classList.contains('fp-wide') ? 'ott_ui_ws_w' : 'ott_ui_drawer_w');
+  grip.addEventListener('pointerdown', (e) => { on = true; sx = e.clientX; sw = panel.getBoundingClientRect().width; grip.setPointerCapture(e.pointerId); document.body.classList.add('resizing'); });
+  grip.addEventListener('pointermove', (e) => {
+    if (!on) return;
+    const stage = $('#waStage').getBoundingClientRect();
+    const w = Math.min(stage.width - 24, Math.max(400, sw + (sx - e.clientX)));
+    panel.style.width = w + 'px';
+  });
+  const end = () => { if (!on) return; on = false; document.body.classList.remove('resizing'); store.set(key(), Math.round(panel.getBoundingClientRect().width)); };
+  grip.addEventListener('pointerup', end); grip.addEventListener('pointercancel', end);
+  grip.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const w = panel.getBoundingClientRect().width + (e.key === 'ArrowLeft' ? 32 : -32);
+    store.set(key(), Math.round(w)); sizeDrawer();
+  });
 }
 function makeDraggable(win, handle) {
   let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
@@ -908,10 +1035,10 @@ RENDER.broadcast = (b) => {
   mode.onchange = renderTarget;
 
   // message + formatting toolbar
-  const msg = el('textarea', { placeholder: 'Type your message… [NAME] personalizes, {a|b} spins, signature auto-appends' });
+  const msg = el('textarea', { placeholder: 'Type your message… [NAME] personalizes, {a|b} spins, signature auto-appends', style: { minHeight: '130px' } });
   const bar = el('div', { className: 'fmt-bar' });
-  [['B', '*', '*'], ['I', '_', '_'], ['S', '~', '~'], ['</>', '```', '```']].forEach(([t, bef, aft]) => bar.append(el('button', { className: 'btn small ghost', onclick: () => wrapSel(msg, bef, aft) }, t)));
-  bar.append(el('button', { className: 'btn small ghost', onclick: () => wrapSel(msg, '[NAME]', '') }, '[NAME]'));
+  [['B', '*', '*', 'Bold'], ['I', '_', '_', 'Italic'], ['S', '~', '~', 'Strikethrough'], ['</>', '```', '```', 'Monospace']].forEach(([t, bef, aft, nm]) => bar.append(el('button', { type: 'button', className: 'btn small ghost', title: nm, 'aria-label': nm, onclick: () => { wrapSel(msg, bef, aft); paintPreview(); } }, t)));
+  bar.append(el('button', { type: 'button', className: 'btn small ghost', title: 'Insert the customer name', onclick: () => { wrapSel(msg, '[NAME]', ''); paintPreview(); } }, '[NAME]'));
 
   const att = attachControl();
   const dMin = el('input', { type: 'number', value: '4', min: '1' }), dMax = el('input', { type: 'number', value: '9', min: '1' });
@@ -920,20 +1047,125 @@ RENDER.broadcast = (b) => {
   let running = false;
   const startBtn = el('button', { className: 'btn primary', onclick: () => run(false) }, 'Send now');
   const schedBtn = el('button', { className: 'btn', onclick: () => run(true) }, 'Schedule');
-  const stopBtn = el('button', { className: 'btn ghost', disabled: true, onclick: () => { running = false; } }, 'Stop');
+  const stopBtn = el('button', { className: 'btn danger', disabled: true, onclick: () => { running = false; } }, 'Stop');
 
-  b.append(
-    lbl('Target', mode), targetBox,
-    lbl('Message', el('div', {}, bar, msg)), quickInsert(msg), att.node,
-    el('div', { className: 'row' }, lbl('Delay min (s)', dMin), lbl('Delay max (s)', dMax)),
+  // ---- Wizard chrome: 1 Recipients → 2 Message → 3 Safety & send ----
+  const STEPS = ['Recipients', 'Message', 'Safety & send'];
+  let step = 0;
+  const stepper = el('ol', { className: 'wz-steps', 'aria-label': 'Broadcast steps' });
+  const panes = STEPS.map(() => el('div', { className: 'wz-pane' }));
+  const backBtn = el('button', { type: 'button', className: 'btn ghost', onclick: () => go(step - 1) }, '← Back');
+  const nextBtn = el('button', { type: 'button', className: 'btn primary', onclick: () => go(step + 1) }, 'Next →');
+  const foot = el('div', { className: 'fp-foot' }, backBtn, el('span', { className: 'grow' }), nextBtn);
+
+  // Step 1 — recipients with a live, honest count.
+  const countBox = el('div', { className: 'wz-count', 'aria-live': 'polite' });
+  const paintCount = () => {
+    if (mode.value !== 'numbers') {
+      const n = curList ? curList.selected().length : 0;
+      countBox.innerHTML = ''; countBox.append(el('b', {}, String(n)), ' selected');
+      return;
+    }
+    const st = numberStats();
+    countBox.innerHTML = '';
+    countBox.append(el('b', {}, String(st.valid.length)), ' recipients');
+    if (st.dupes) countBox.append(el('span', { className: 'wz-tag warn' }, st.dupes + ' duplicate' + (st.dupes > 1 ? 's' : '') + ' removed'));
+    if (st.invalid) countBox.append(el('span', { className: 'wz-tag bad' }, st.invalid + ' invalid removed'));
+  };
+  numbers.addEventListener('input', paintCount);
+  targetBox.addEventListener('change', paintCount);
+  targetBox.addEventListener('click', () => setTimeout(paintCount, 0));
+  mode.addEventListener('change', () => setTimeout(paintCount, 0));
+  panes[0].append(lbl('Send to', mode), targetBox, countBox,
+    el('div', { className: 'fp-note' }, 'Message only customers who know your business. Duplicates and numbers that are too short or too long are removed automatically.'));
+
+  // Step 2 — editor + a WhatsApp-bubble preview with [NAME] filled in.
+  const bubble = el('div', { className: 'wa-bubble' });
+  const bubbleTime = el('span', { className: 'wa-time' });
+  const paintPreview = () => {
+    const sample = recipients()[0];
+    const name = (sample && sample.name) || 'Ravi';
+    const t = (msg.value.trim() || 'Your message preview appears here.').replace(/\[NAME\]/gi, name);
+    bubble.innerHTML = '';
+    const f = att.get();
+    if (f && /^data:image\//.test(f.data || '')) bubble.append(el('img', { src: f.data, alt: '', className: 'wa-img' }));
+    else if (f) bubble.append(el('div', { className: 'wa-file' }, '📎 ' + (f.name || 'Attachment')));
+    bubble.append(el('div', { className: 'wa-text' }, ...waFormat(t)));
+    const d = new Date(); bubbleTime.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' ✓✓';
+    bubble.append(bubbleTime);
+  };
+  msg.addEventListener('input', paintPreview);
+  att.node.addEventListener('change', () => { setTimeout(paintPreview, 250); setTimeout(paintPreview, 1200); });
+  att.node.addEventListener('click', () => setTimeout(paintPreview, 0));
+  panes[1].append(
+    el('div', { className: 'wz-split' },
+      el('div', { className: 'wz-col' }, lbl('Message', el('div', {}, bar, msg)), quickInsert(msg), att.node),
+      el('div', { className: 'wz-col' }, el('div', { className: 'lbl-text' }, 'Preview'), el('div', { className: 'wa-preview' }, bubble))));
+
+  // Step 3 — pacing, ETA, schedule, live progress.
+  const speed = el('input', { type: 'range', min: '2', max: '60', step: '1', value: '6', 'aria-label': 'Average gap between messages (seconds)' });
+  const speedOut = el('output', { className: 'wz-speed' });
+  const eta = el('div', { className: 'wz-eta' });
+  const fromLine = el('div', { className: 'wz-from' });
+  const stats = { sent: el('b', {}, '0'), failed: el('b', {}, '0'), left: el('b', {}, '0') };
+  const statRow = el('div', { className: 'wz-stats', 'aria-live': 'polite' },
+    el('div', { className: 'ok' }, stats.sent, el('span', {}, 'Sent')),
+    el('div', { className: 'bad' }, stats.failed, el('span', {}, 'Failed')),
+    el('div', {}, stats.left, el('span', {}, 'Remaining')));
+  const fmtDur = (sec) => { sec = Math.round(sec); if (sec < 60) return sec + ' s'; const m = Math.round(sec / 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
+  const paintEta = () => {
+    const n = recipients().length;
+    const lo = Math.max(1, +dMin.value || 4), hi = Math.max(lo, +dMax.value || 9);
+    speedOut.textContent = lo + '–' + hi + ' s gap';
+    eta.textContent = n ? `${n} message${n > 1 ? 's' : ''} · about ${fmtDur(n * (lo + hi) / 2)}` : 'No recipients yet';
+    if (!running) { stats.left.textContent = String(n); }
+    const lbx = accLabel(activeId);
+    fromLine.innerHTML = ''; fromLine.append('Sending from: ', el('b', {}, lbx || 'current account'));
+  };
+  speed.oninput = () => { const v = +speed.value; dMin.value = String(Math.max(1, Math.round(v * 0.65))); dMax.value = String(Math.max(+dMin.value, Math.round(v * 1.5))); paintEta(); };
+  dMin.oninput = dMax.oninput = paintEta;
+  panes[2].append(fromLine,
+    el('div', { className: 'lbl-text' }, 'Gap between messages ', speedOut),
+    speed,
+    el('div', { className: 'wz-hint' }, el('span', {}, 'Faster'), el('span', {}, 'Safer')),
+    el('details', { className: 'wz-adv' }, el('summary', {}, 'Exact delay'), el('div', { className: 'row' }, lbl('Delay min (s)', dMin), lbl('Delay max (s)', dMax))),
+    eta,
     lbl('Schedule for (optional)', when),
     el('div', { className: 'row' }, startBtn, schedBtn, stopBtn),
-    el('div', { className: 'progress' }, barI), log,
-  );
-  renderTarget();
+    statRow,
+    el('div', { className: 'progress' }, barI), log);
 
+  function go(i) {
+    if (running) return;
+    if (i > step && step === 0 && !recipients().length) return toast('Add or select recipients first', 'err');
+    if (i > step && step === 1 && !msg.value.trim() && !att.get()) return toast('Write a message or attach a file', 'err');
+    step = Math.max(0, Math.min(STEPS.length - 1, i));
+    panes.forEach((p, k) => p.classList.toggle('hidden', k !== step));
+    stepper.querySelectorAll('li').forEach((li, k) => { li.classList.toggle('on', k === step); li.classList.toggle('done', k < step); if (k === step) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current'); });
+    backBtn.disabled = step === 0;
+    nextBtn.classList.toggle('hidden', step === STEPS.length - 1);
+    if (step === 1) paintPreview();
+    if (step === 2) paintEta();
+  }
+  STEPS.forEach((n, k) => stepper.append(el('li', {}, el('button', { type: 'button', onclick: () => { if (k <= step) go(k); else { for (let j = step + 1; j <= k; j++) { const before = step; go(j); if (step === before) break; } } } }, el('i', {}, String(k + 1)), n))));
+
+  b.append(stepper, ...panes, foot);
+  renderTarget();
+  go(0); paintCount();
+
+  // Numbers mode: dedupe and drop anything that cannot be a phone number (8–15 digits).
+  function numberStats() {
+    const seen = new Set(); const valid = []; let dupes = 0, invalid = 0;
+    for (const raw of numbers.value.split(/\r?\n/)) {
+      const n = digits(raw); if (!n) continue;
+      if (n.length < 8 || n.length > 15) { invalid++; continue; }
+      if (seen.has(n)) { dupes++; continue; }
+      seen.add(n); valid.push(n);
+    }
+    return { valid, dupes, invalid };
+  }
   function recipients() {
-    if (mode.value === 'numbers') return numbers.value.split(/\r?\n/).map(s => digits(s)).filter(Boolean).map(n => ({ jid: n + '@c.us', name: '' }));
+    if (mode.value === 'numbers') return numberStats().valid.map(n => ({ jid: n + '@c.us', name: '' }));
     return curList ? curList.selected() : [];
   }
   async function run(schedule) {
@@ -947,25 +1179,48 @@ RENDER.broadcast = (b) => {
       const t = new Date(when.value).getTime(); if (isNaN(t) || t <= Date.now()) return toast('Pick a future time', 'err');
       const jobs = store.get('ott_schedule', []); const acc = accounts.find(a => a.id === activeId);
       jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: recips.map(r => jidNumber(r.jid)), message: msg.value.trim(), when: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
-      store.set('ott_schedule', jobs); return toast('Broadcast scheduled');
+      store.set('ott_schedule', jobs); try { refreshRailBadges(); } catch (_) {} return toast('Broadcast scheduled');
     }
     if (!(await isConnected())) return toast('WhatsApp not linked', 'err');
-    running = true; startBtn.disabled = true; stopBtn.disabled = false; log.innerHTML = ''; barI.style.width = '0%';
+    running = true; startBtn.disabled = true; schedBtn.disabled = true; stopBtn.disabled = false; backBtn.disabled = true; log.innerHTML = ''; barI.style.width = '0%';
     const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9); const file = att.get();
-    let ok = 0, fail = 0, done = 0;
+    let ok = 0, fail = 0, done = 0, stopped = false;
+    const paintStats = () => { stats.sent.textContent = String(ok); stats.failed.textContent = String(fail); stats.left.textContent = String(recips.length - done); };
+    paintStats();
     for (const r of recips) {
-      if (!running) { line(log, 'Stopped.', 'bad'); break; }
+      if (!running) { line(log, 'Stopped.', 'bad'); stopped = true; break; }
       const text = personalize(msg.value.trim(), r);
       const res = file ? await sendMediaToJid(r.jid, file.data, text, file.name) : await sendToJid(r.jid, text);
       done++; res.ok ? ok++ : fail++;
       line(log, `${res.ok ? '✓' : '✗'} ${r.name || jidNumber(r.jid)}${res.ok ? '' : ' — ' + (res.err || '')}`, res.ok ? 'ok' : 'bad');
       barI.style.width = Math.round(done / recips.length * 100) + '%';
+      paintStats();
       if (running && done < recips.length) await sleep((dmin + Math.random() * (dmax - dmin)) * 1000);
     }
-    running = false; startBtn.disabled = false; stopBtn.disabled = true;
+    running = false; startBtn.disabled = false; schedBtn.disabled = false; stopBtn.disabled = true; backBtn.disabled = false;
+    // UI-only record for the Home dashboard ("last broadcast" card). New key, additive.
+    try { const acc = accounts.find(a => a.id === activeId); store.set('ott_ui_last_bcast', { ts: Date.now(), accId: activeId, accName: acc ? acc.name : '', total: recips.length, ok, fail, stopped }); } catch (_) {}
     line(log, `Done — ${ok} sent, ${fail} failed of ${recips.length}.`, ok ? 'ok' : 'bad'); toast(`Sent ${ok}/${recips.length}`);
   }
 };
+
+// Render WhatsApp markdown (*bold* _italic_ ~strike~ ```mono```) as safe DOM nodes.
+function waFormat(t) {
+  const out = [];
+  const re = /(\*[^*\n]+\*|_[^_\n]+_|~[^~\n]+~|```[\s\S]+?```)/g;
+  let last = 0, m;
+  while ((m = re.exec(t))) {
+    if (m.index > last) out.push(t.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('```')) out.push(el('code', {}, tok.slice(3, -3)));
+    else if (tok[0] === '*') out.push(el('b', {}, tok.slice(1, -1)));
+    else if (tok[0] === '_') out.push(el('i', {}, tok.slice(1, -1)));
+    else out.push(el('s', {}, tok.slice(1, -1)));
+    last = m.index + tok.length;
+  }
+  if (last < t.length) out.push(t.slice(last));
+  return out;
+}
 
 RENDER.direct = (b) => {
   const num = el('input', { placeholder: '919876543210' });
@@ -1218,7 +1473,12 @@ RENDER.quick = (b) => {
     selAll.checked = visible.length > 0 && visible.every((i) => selected.has(i));
     selCount.textContent = n ? `${n} selected` : '';
     selCount.style.color = n ? 'var(--danger)' : 'var(--muted)';
-    if (!items.length) { list.append(el('div', { className: 'muted empty-state' }, qs.length ? 'No products match your search.' : 'No products saved yet — add one above.')); return; }
+    if (!items.length) {
+      if (qs.length) list.append(el('div', { className: 'muted empty-state' }, 'No products match your search.'));
+      else list.append(emptyState('No quick replies yet', 'Save your price list, timings or a product photo once — then send it to any chat in one click.',
+        [el('button', { type: 'button', className: 'btn small primary', onclick: () => { const f = b.querySelector('input,textarea'); if (f) f.focus(); } }, '＋ Add your first reply')]));
+      return;
+    }
     list.append(el('div', { className: 'muted', style: { fontSize: '12px', margin: '0 0 8px' } },
       items.length + ' item(s)' + (n && n > items.length ? ` · ${n} selected in total` : '')));
     items.forEach(({ it, i }) => list.append(catalogItem(it, i)));
@@ -1533,9 +1793,17 @@ RENDER.autoreply = (b) => {
   cfg.fallback = cfg.fallback || '';
   const persist = () => { store.set(key, cfg); applyAutoreply(activeId); };
 
-  const chip = el('span', { className: 'chip ' + (cfg.on ? 'on' : 'off') }, cfg.on ? 'Running' : 'Stopped');
+  // Big status header — the one thing an owner checks first: is the bot answering?
   const toggle = chk(cfg.on);
-  toggle.onchange = () => { cfg.on = toggle.checked; chip.className = 'chip ' + (cfg.on ? 'on' : 'off'); chip.textContent = cfg.on ? 'Running' : 'Stopped'; persist(); };
+  toggle.setAttribute('aria-label', 'Bot on or off');
+  const stTitle = el('b', {}), stSub = el('span', {});
+  const status = el('div', { className: 'ar-status' }, el('div', { className: 'ar-dot', 'aria-hidden': 'true' }), el('div', { className: 'ar-st-txt' }, stTitle, stSub), toggle);
+  const paintStatus = () => {
+    status.classList.toggle('on', cfg.on);
+    stTitle.textContent = cfg.on ? 'Bot is ON' : 'Bot is OFF';
+    stSub.textContent = (cfg.on ? 'Replying automatically on ' : 'Not replying on ') + (accLabel(activeId) || 'this account') + ' · ' + cfg.rules.length + ' rule' + (cfg.rules.length === 1 ? '' : 's');
+  };
+  toggle.onchange = () => { cfg.on = toggle.checked; paintStatus(); persist(); try { refreshRailBadges(); } catch (_) {} toast(cfg.on ? 'Bot started' : 'Bot stopped'); };
 
   // Add-rule builder
   const kw = el('input', { placeholder: 'User sends… (keyword / phrase)' });
@@ -1547,31 +1815,52 @@ RENDER.autoreply = (b) => {
     kw.value = rep.value = ''; drawRules(); persist(); toast('Rule added');
   } }, '＋ Add rule');
 
-  const rulesBox = el('div', { className: 'rules' });
+  // Starter templates — fill the builder, the owner edits and adds.
+  const TEMPLATES = [
+    ['Price', 'price', 'Thanks for asking! Our price list: …\nReply with the product name for the exact rate.'],
+    ['Timing', 'timing', 'We are open Mon–Sat, 10 am – 8 pm. Sunday closed.'],
+    ['Location', 'address', 'Find us here: <your address / Google Maps link>'],
+  ];
+  const useTpl = ([, k, r]) => { cond.value = 'contains'; kw.value = k; rep.value = r; rep.focus(); toast('Template filled — edit and press Add rule'); };
+
+  const rulesBox = el('div', { className: 'rules ar-rules' });
   const drawRules = () => {
     rulesBox.innerHTML = '';
-    if (!cfg.rules.length) { rulesBox.append(el('div', { className: 'muted empty-state' }, 'No rules yet.')); return; }
-    cfg.rules.forEach((r, i) => rulesBox.append(el('div', { className: 'qr-item' },
-      el('div', { className: 'txt' }, el('b', {}, `${COND[r.type] || r.type}: “${r.keyword}”`),
-        el('div', { className: 'muted', style: { fontSize: '12px' } }, '→ ' + r.reply.slice(0, 54))),
-      el('button', { className: 'btn small ghost', onclick: () => { cfg.rules.splice(i, 1); drawRules(); persist(); } }, '✕'))));
+    paintStatus();
+    if (!cfg.rules.length) {
+      rulesBox.append(emptyState('No rules yet', 'Start from a template — edit the reply, then press Add rule.',
+        TEMPLATES.map((t) => el('button', { type: 'button', className: 'btn small', onclick: () => useTpl(t) }, '＋ ' + t[0]))));
+      return;
+    }
+    cfg.rules.forEach((r, i) => rulesBox.append(el('div', { className: 'ar-card' },
+      el('div', { className: 'ar-when' }, el('span', { className: 'ar-cond' }, COND[r.type] || r.type), el('b', {}, '“' + r.keyword + '”')),
+      el('div', { className: 'ar-reply' }, r.reply),
+      el('button', { type: 'button', className: 'btn small ghost ar-del', 'aria-label': 'Delete rule ' + r.keyword, title: 'Delete rule', onclick: () => { cfg.rules.splice(i, 1); drawRules(); persist(); } }, '✕'))));
   };
 
   const fallback = el('textarea', { value: cfg.fallback, placeholder: 'Fallback reply when nothing matches (optional)' });
   fallback.oninput = () => { cfg.fallback = fallback.value; };
 
   b.append(
-    el('div', { className: 'fp-note' }, 'Auto-replies to incoming messages on THIS account. Runs while the app is open and the account is linked.'),
-    el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '10px' } }, toggle, 'Enable / Start bot', chip),
-    el('div', { className: 'fp-sec' }, 'Add a rule', el('span', {}, 'If the incoming message matches, the bot replies')),
+    status,
+    el('div', { className: 'fp-sec' }, 'Rules', el('span', {}, 'If an incoming message matches, the bot replies')),
+    rulesBox,
+    el('div', { className: 'fp-sec' }, 'Add a rule', el('span', {}, el('span', { className: 'tpl-row' }, 'Templates: ', ...TEMPLATES.map((t) => el('button', { type: 'button', className: 'linkish', onclick: () => useTpl(t) }, t[0]))))),
     el('div', { className: 'row' }, lbl('User sends', kw), lbl('Condition', cond)),
     lbl('Reply with', rep), addBtn,
-    el('div', { style: { borderTop: '1px solid var(--line)', margin: '4px 0' } }),
-    lbl('Rules', rulesBox),
     lbl('Fallback reply (optional)', fallback),
-    el('button', { className: 'btn primary', onclick: () => { persist(); toast('Autoreply saved & applied'); } }, 'Save & apply'));
+    el('div', { className: 'fp-foot' }, el('span', { className: 'muted small' }, 'Runs while the app is open and this account is linked.'), el('span', { className: 'grow' }),
+      el('button', { className: 'btn primary', onclick: () => { persist(); toast('Autoreply saved & applied'); } }, 'Save & apply')));
   drawRules();
 };
+
+// Shared empty state: a title, one line of help, and the actions that fix it.
+function emptyState(title, text, actions) {
+  return el('div', { className: 'empty-state es' },
+    el('div', { className: 'es-ico', 'aria-hidden': 'true' }, '✦'),
+    el('b', {}, title), el('p', {}, text),
+    actions && actions.length ? el('div', { className: 'es-acts' }, ...actions) : null);
+}
 
 // Filter the LIVE WhatsApp chat list by clicking its native filter chip (like WA CRM).
 function chatFilter(name) {
@@ -2937,13 +3226,32 @@ RENDER.leads = (b) => {
       const leads = store.get('ott_leads', []).filter(L =>
         (f === 'all' || L.status === f) && (tf === 'all' || (L.type || 'new') === tf) &&
         (!q || (L.name || '').toLowerCase().includes(q) || L.number.includes(q)));
-      if (!leads.length) { list.append(el('div', { className: 'muted empty-state' }, 'No leads match. Open a chat and click “＋ Lead”.')); return; }
-      list.append(el('div', { className: 'muted', style: { fontSize: '12px', margin: '0 0 8px' } }, leads.length + ' lead(s)'));
+      if (!leads.length) {
+        if (store.get('ott_leads', []).length) list.append(el('div', { className: 'muted empty-state' }, 'No leads match these filters.'));
+        else list.append(emptyState('No leads yet', 'Open any chat in WhatsApp and click “＋ Lead” — the customer lands here with follow-up reminders.',
+          [el('button', { type: 'button', className: 'btn small primary', onclick: () => closeFeature() }, 'Go to WhatsApp')]));
+        return;
+      }
+      list.append(el('div', { className: 'muted', style: { fontSize: '12.5px', margin: '0 0 8px' } }, leads.length + ' lead(s)'));
+      if (viewMode === 'board') { list.append(leadBoard(leads, draw)); return; }
       leads.forEach(L => list.append(leadCard(L, draw)));
     };
     typeF.onchange = draw; filter.onchange = draw; search.oninput = draw;
-    boxc.append(el('div', { className: 'row' }, lbl('Type', typeF), lbl('Status', filter), lbl('Search', search)), list);
+    // List / Board is a view preference only; the board moves cards with the same updateLead().
+    let viewMode = store.get('ott_ui_leads_view', 'list');
+    const viewSeg = el('div', { className: 'fp-seg lead-view', role: 'group', 'aria-label': 'Leads view' });
+    const paintSeg = () => { viewSeg.innerHTML = ''; [['list', 'List'], ['board', 'Board']].forEach(([v, n]) => viewSeg.append(el('button', { type: 'button', className: viewMode === v ? 'active' : '', 'aria-pressed': viewMode === v ? 'true' : 'false', onclick: () => { viewMode = v; store.set('ott_ui_leads_view', v); paintSeg(); draw(); } }, n))); };
+    paintSeg();
+    boxc.append(el('div', { className: 'row lead-tools' }, lbl('Type', typeF), lbl('Status', filter), lbl('Search', search), viewSeg), list);
     draw();
+  }
+
+  function leadBars(title, pairs, total) {
+    const max = Math.max(1, ...pairs.map(p => p[1]));
+    return el('figure', { className: 'lead-bars' }, el('figcaption', {}, title),
+      ...pairs.map(([n, c]) => el('div', { className: 'lbar' }, el('span', { className: 'lbar-n' }, n),
+        el('span', { className: 'lbar-track' }, el('i', { style: { '--w': (c / max * 100).toFixed(1) + '%' } })),
+        el('b', {}, String(c), total ? el('small', {}, ' ' + Math.round(c / total * 100) + '%') : null))));
   }
 
   function reportView() {
@@ -2969,6 +3277,8 @@ RENDER.leads = (b) => {
       body.append(
         el('div', { className: 'row', style: { flexWrap: 'wrap', gap: '10px' } },
           chip('Total', rows.length), chip('Won', won, '#12b866'), chip('Lost', lost, '#e5484d'), chip('Win rate', rate + '%', '#3b82f6')),
+        leadBars('Pipeline by status', LEAD_STATUSES.map(([v, n]) => [n, byStatus[v] || 0]), rows.length),
+        leadBars('Leads by type', LEAD_TYPES.map(([v, n]) => [n, byType[v] || 0]), rows.length),
         el('div', { className: 'fp-note', style: { marginTop: '14px' } }, 'By status'),
         el('div', { className: 'row', style: { flexWrap: 'wrap', gap: '8px' } }, ...LEAD_STATUSES.map(([v]) => el('div', { className: 'card', style: { padding: '8px 12px', display: 'flex', alignItems: 'center', gap: '8px' } }, statusTag(v), el('b', {}, String(byStatus[v] || 0))))),
         el('div', { className: 'fp-note', style: { marginTop: '14px' } }, 'By type'),
@@ -2982,6 +3292,33 @@ RENDER.leads = (b) => {
     toEl.onchange = () => { quick.value = '0'; draw(); };
     boxc.append(el('div', { className: 'row' }, lbl('Range', quick), lbl('From', fromEl), lbl('To', toEl)), body);
     draw();
+  }
+
+  function leadBoard(leads, refresh) {
+    const board = el('div', { className: 'lead-board' });
+    LEAD_STATUSES.forEach(([v, n]) => {
+      const col = leads.filter(L => L.status === v);
+      const drop = el('div', { className: 'lb-cards' });
+      const colEl = el('section', { className: 'lb-col', 'aria-label': n },
+        el('header', {}, statusTag(v), el('span', { className: 'lb-n' }, String(col.length))), drop);
+      colEl.addEventListener('dragover', (e) => { e.preventDefault(); colEl.classList.add('over'); });
+      colEl.addEventListener('dragleave', (e) => { if (!colEl.contains(e.relatedTarget)) colEl.classList.remove('over'); });
+      colEl.addEventListener('drop', (e) => { e.preventDefault(); colEl.classList.remove('over'); const id = e.dataTransfer.getData('text/lead'); if (id) { updateLead(id, { status: v }); refresh(); } });
+      col.forEach(L => {
+        const st = el('select', { 'aria-label': 'Status of ' + (L.name || L.number) }); LEAD_STATUSES.forEach(([sv, sn]) => st.append(el('option', { value: sv }, sn))); st.value = L.status;
+        st.onchange = () => { updateLead(L.id, { status: st.value }); refresh(); };
+        const card = el('article', { className: 'lb-card', draggable: true },
+          el('b', {}, L.name || L.number), el('span', { className: 'lb-num' }, L.number),
+          el('div', { className: 'lb-meta' }, typeTag(L.type || 'new'), L.seqActive && L.seqNextTs ? el('span', { className: 'lb-next' }, 'Next ' + new Date(L.seqNextTs).toLocaleDateString([], { day: 'numeric', month: 'short' })) : null),
+          st);
+        card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/lead', L.id); e.dataTransfer.effectAllowed = 'move'; card.classList.add('drag'); });
+        card.addEventListener('dragend', () => card.classList.remove('drag'));
+        drop.append(card);
+      });
+      if (!col.length) drop.append(el('div', { className: 'lb-empty' }, 'Drop here'));
+      board.append(colEl);
+    });
+    return board;
   }
 
   function leadCard(L, refresh) {
@@ -3187,7 +3524,28 @@ RENDER.invoice = (b) => {
       return { inv, html: invoiceHtml(inv), number, customer };
     }
     const afterIssue = (r) => { cfg.counter = (cfg.counter || 1) + 1; saveCfg(); logInvoice({ inv: r.inv, number: r.number, customer: r.customer }); };
-    boxc.append(el('div', {},
+    // Live preview: the same invoiceHtml() the PDF uses, rendered quietly (no toasts, no counter bump).
+    const pvFrame = el('iframe', { className: 'inv-frame', title: 'Invoice preview', sandbox: '' });
+    const pvNote = el('div', { className: 'inv-pv-note' });
+    let pvT = 0;
+    const paintPreview = () => {
+      clearTimeout(pvT);
+      pvT = setTimeout(() => {
+        try {
+          if (!cfg.name) { pvNote.textContent = 'Set up your business in “Business Settings” to see the preview.'; pvFrame.srcdoc = ''; return; }
+          const customer = { name: cn.value.trim() || 'Customer name', phone: cp.value.trim(), email: ce.value.trim(), address: ca.value.trim(), gstin: cg.value.trim(), state: cs.value.trim() };
+          const rows = items.filter(it => (it.desc || '').trim());
+          const v = invoiceCompute(rows.length ? rows : [{ desc: 'Item', qty: 1, price: 0, hsn: '', gst: 18 }], +discount.value || 0, cfg, customer);
+          const number = (cfg.prefix || 'INV-') + String(cfg.counter || 1).padStart(4, '0');
+          pvFrame.srcdoc = invoiceHtml({ ...v, number, date: new Date().toLocaleDateString('en-IN'), cfg, customer, template: tmpl.value, notes: notes.value.trim() });
+          pvNote.textContent = 'Live preview · ' + number;
+        } catch (e) { pvNote.textContent = 'Preview unavailable'; }
+      }, 180);
+    };
+    const formCol = el('div', { className: 'inv-form' });
+    formCol.addEventListener('input', paintPreview); formCol.addEventListener('change', paintPreview); formCol.addEventListener('click', () => setTimeout(paintPreview, 0));
+    boxc.append(el('div', { className: 'inv-split' }, formCol, el('div', { className: 'inv-pv' }, pvNote, el('div', { className: 'inv-paper' }, pvFrame))));
+    formCol.append(el('div', {},
       el('div', { className: 'fp-note' }, 'Customer'),
       el('div', { className: 'row' }, el('button', { className: 'btn small', onclick: () => pickCustomer(c => { cn.value = c.name || c.number; cp.value = c.number; }) }, 'Choose from chat list')),
       el('div', { className: 'row' }, lbl('Name', cn), lbl('Phone', cp)),
@@ -3200,8 +3558,9 @@ RENDER.invoice = (b) => {
       el('div', { className: 'row' },
         el('button', { className: 'btn ghost', onclick: () => { const r = computeInvoice(); if (r) previewInvoice(r.html); } }, 'Preview'),
         el('button', { className: 'btn', onclick: async () => { const r = computeInvoice(); if (!r) return; const pdf = await ott.renderInvoicePdf(r.html); if (!pdf.ok) return toast('PDF failed', 'err'); el('a', { href: pdf.data, download: r.number + '.pdf' }).click(); toast('PDF downloaded'); afterIssue(r); } }, 'Download PDF'),
-        el('button', { className: 'btn primary', onclick: async () => { const r = computeInvoice(); if (!r) return; if (!digits(r.customer.phone)) return toast('Customer phone needed to send', 'err'); const pdf = await ott.renderInvoicePdf(r.html); if (!pdf.ok) return toast('PDF failed', 'err'); const sr = await sendMediaToJidOn(activeId, digits(r.customer.phone) + '@c.us', pdf.data, 'Invoice ' + r.number, r.number + '.pdf'); toast(sr.ok ? 'Invoice sent to ' + r.customer.name : 'Send failed', sr.ok ? 'ok' : 'err'); afterIssue(r); } }, 'Generate & Send'))));
+        el('button', { className: 'btn primary', onclick: async () => { const r = computeInvoice(); if (!r) return; if (!digits(r.customer.phone)) return toast('Customer phone needed to send', 'err'); const pdf = await ott.renderInvoicePdf(r.html); if (!pdf.ok) return toast('PDF failed', 'err'); const sr = await sendMediaToJidOn(activeId, digits(r.customer.phone) + '@c.us', pdf.data, 'Invoice ' + r.number, r.number + '.pdf'); toast(sr.ok ? 'Invoice sent to ' + r.customer.name : 'Send failed', sr.ok ? 'ok' : 'err'); afterIssue(r); paintPreview(); } }, 'Generate & Send'))));
     drawItems();
+    paintPreview();
   }
 };
 
@@ -3453,7 +3812,9 @@ RENDER.schedule = (b) => {
   const list = el('div', { className: 'rules' });
   const draw = () => {
     list.innerHTML = ''; const jobs = store.get('ott_schedule', []).filter(j => j.accId === activeId).reverse();
-    if (!jobs.length) list.append(el('div', { className: 'muted empty-state' }, 'No scheduled broadcasts.'));
+    if (!jobs.length) list.append(emptyState('Nothing scheduled', 'Write a message once and let it go out later — even while you are busy.',
+      [['Follow-up', 'Hi! Just following up on your enquiry. Shall I share the details?'], ['Festival offer', '🎉 Festival offer: flat 10% off this week only. Reply YES to book.'], ['Payment reminder', 'Gentle reminder: your payment is due. Please ignore if already paid. Thank you!']]
+        .map(([n, t]) => el('button', { type: 'button', className: 'btn small', onclick: () => { msg.value = t; numbers.focus(); toast('Template filled — add numbers and a time'); } }, '＋ ' + n))));
     jobs.forEach(j => list.append(el('div', { className: 'qr-item' },
       el('div', { className: 'txt' }, el('b', {}, new Date(j.when).toLocaleString()),
         el('div', { className: 'muted', style: { fontSize: '12px' } }, `${j.numbers.length} recipients · ${j.status}${j.ok != null ? ` (${j.ok} sent)` : ''}`)),

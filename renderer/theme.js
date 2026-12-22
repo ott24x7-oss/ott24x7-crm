@@ -6,27 +6,30 @@
 // Every palette is now a softly hue-tinted light ground built for the neumorphic layer in
 // styles.css; the accent hue is what tells them apart. Ids never change, so a remembered
 // choice keeps working. Graphite remains the one deliberate dark theme, renamed Midnight.
+// 0.45: curated to four. Old ids still resolve (THEME_ALIAS) so a remembered choice
+// lands on the nearest new theme instead of silently resetting.
 const THEMES = [
+  { id: 'midnight', name: 'Midnight Teal', g: 200, a: 152, gc: 0.022, dark: true },
+  { id: 'graphite', name: 'Graphite', g: 250, a: 152, gc: 0.006, ac: 0.17, dark: true },
+  { id: 'daylight', name: 'Porcelain', g: 220, a: 152, gc: 0.012 },
   { id: 'emerald', name: 'Emerald', g: 165, a: 152 },
-  { id: 'ocean', name: 'Ocean', g: 245, a: 232 },
-  { id: 'violet', name: 'Violet', g: 295, a: 300 },
-  { id: 'amber', name: 'Amber', g: 80, a: 75 },
-  { id: 'rose', name: 'Rose', g: 355, a: 12 },
-  { id: 'cyan', name: 'Cyan', g: 210, a: 195 },
-  { id: 'crimson', name: 'Crimson', g: 25, a: 27 },
-  { id: 'lime', name: 'Lime', g: 128, a: 128 },
-  { id: 'indigo', name: 'Indigo', g: 272, a: 268 },
-  { id: 'magenta', name: 'Magenta', g: 330, a: 330 },
-  { id: 'graphite', name: 'Midnight (dark)', g: 250, a: 250, mono: true, dark: true },
-  { id: 'daylight', name: 'Porcelain', g: 200, a: 152 },
 ];
+const THEME_DEFAULT = 'midnight';
+const THEME_ALIAS = {
+  ocean: 'daylight', violet: 'daylight', indigo: 'daylight', magenta: 'daylight', rose: 'daylight', crimson: 'daylight', amber: 'daylight',
+  cyan: 'emerald', lime: 'emerald',
+};
+function resolveTheme(id) {
+  if (THEMES.some(function (x) { return x.id === id; })) return id;
+  return THEME_ALIAS[id] || THEME_DEFAULT;
+}
 
 function themeTokens(t) {
   const g = t.g, a = t.a;
   // Ground chroma has to be high enough to actually SEE the hue at low lightness —
   // 0.016 rendered every dark theme as the same near-black.
-  const gc = t.mono ? 0.006 : 0.038;
-  const ac = t.mono ? 0.03 : 0.18;
+  const gc = t.gc != null ? t.gc : (t.mono ? 0.006 : 0.038);
+  const ac = t.ac != null ? t.ac : (t.mono ? 0.03 : 0.18);
   const r3 = function (n) { return Math.round(n * 1000) / 1000; };
 
   if (!t.dark) {
@@ -90,13 +93,15 @@ function themeTokens(t) {
 }
 
 function applyTheme(id, save) {
-  const t = THEMES.find(function (x) { return x.id === id; }) || THEMES[0];
+  const rid = resolveTheme(id);
+  const t = THEMES.find(function (x) { return x.id === rid; }) || THEMES[0];
   const tok = themeTokens(t);
   const r = document.documentElement;
   Object.keys(tok).forEach(function (k) { r.style.setProperty(k, tok[k]); });
   r.setAttribute('data-theme', t.id);
   r.style.colorScheme = t.dark ? 'dark' : 'light';
-  if (save !== false) { try { store.set('ott_theme', t.id); } catch (e) {} }
+  // An old id that was mapped is re-saved under its new id, so the mapping happens once.
+  if (save !== false || (id && id !== t.id)) { try { store.set('ott_theme', t.id); } catch (e) {} }
   // The chips / widget / lead button injected into WhatsApp carry their own colours —
   // refresh them so they pick up the new accent too.
   try {
@@ -110,53 +115,38 @@ function applyTheme(id, save) {
 
 function themeSwatch(t) {
   const k = themeTokens(t);
-  return el('div', {
-    style: {
-      width: '100%', height: '44px', borderRadius: '9px', background: k['--bg'],
-      border: '1px solid ' + (t.dark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.14)'),
-      display: 'flex', alignItems: 'flex-end', gap: '4px', padding: '7px',
-    },
-  },
-    el('div', { style: { flex: '1', height: '10px', borderRadius: '5px', background: k['--green'] } }),
-    el('div', { style: { width: '20px', height: '10px', borderRadius: '5px', background: k['--panel-2'] } }));
+  return el('div', { className: 'th-sw', style: { background: k['--bg'] } },
+    el('div', { className: 'th-sw-rail', style: { background: k['--rail'] } }),
+    el('div', { className: 'th-sw-main' },
+      el('div', { className: 'th-sw-card', style: { background: k['--panel'] } }),
+      el('div', { className: 'th-sw-btn', style: { background: k['--green'] } })));
 }
 
+// A small popover under the palette button — not a modal; click away or Esc closes it.
 function openThemePicker() {
-  const grid = el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', marginTop: '2px' } });
-  const box = el('div', { className: 'modal-box', style: { width: '460px' } },
-    el('h3', {}, 'Colour theme'),
-    el('div', { className: 'muted', style: { fontSize: '12.5px', marginTop: '-7px' } },
-      'Applies instantly and is remembered on this device.'),
-    grid);
-  const scrim = el('div', { className: 'modal-scrim', onclick: function (e) { if (e.target === scrim) scrim.remove(); } }, box);
-
+  const old = document.getElementById('themePop'); if (old) { old.remove(); return; }
+  const btn = document.getElementById('themeBtn');
+  const pop = el('div', { id: 'themePop', className: 'theme-pop', role: 'dialog', 'aria-label': 'Colour theme' },
+    el('div', { className: 'theme-pop-h' }, el('b', {}, 'Colour theme'), el('span', {}, 'Saved on this device')));
+  const grid = el('div', { className: 'theme-grid', role: 'radiogroup', 'aria-label': 'Themes' });
+  pop.append(grid);
+  const close = function () { pop.remove(); document.removeEventListener('pointerdown', away, true); document.removeEventListener('keydown', esc, true); try { btn && btn.focus(); } catch (e) {} };
+  const away = function (e) { if (!pop.contains(e.target) && e.target !== btn && !(btn && btn.contains(e.target))) close(); };
+  const esc = function (e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
   function draw() {
     grid.innerHTML = '';
-    let active = 'graphite';
-    try { active = store.get('ott_theme', 'graphite'); } catch (e) {}
+    let active = THEME_DEFAULT;
+    try { active = resolveTheme(store.get('ott_theme', THEME_DEFAULT)); } catch (e) {}
     THEMES.forEach(function (t) {
       const on = t.id === active;
-      const cell = el('div', {
-        title: t.name,
+      grid.append(el('button', {
+        type: 'button', className: 'theme-opt' + (on ? ' on' : ''), role: 'radio', 'aria-checked': on ? 'true' : 'false',
         onclick: function () { applyTheme(t.id, true); draw(); toast(t.name + ' theme applied'); },
-        style: {
-          cursor: 'pointer', padding: '7px', borderRadius: '11px',
-          border: '1px solid ' + (on ? 'var(--green)' : 'var(--line)'),
-          background: on ? 'rgba(255,255,255,.05)' : 'transparent',
-          transition: 'border-color .14s, background .14s',
-        },
-      }, themeSwatch(t),
-        el('div', {
-          style: {
-            fontSize: '11.5px', fontWeight: on ? '700' : '500', marginTop: '6px',
-            textAlign: 'center', color: on ? 'var(--green-soft)' : 'var(--muted)',
-          },
-        }, t.name + (on ? '  ✓' : '')));
-      grid.append(cell);
+      }, themeSwatch(t), el('span', {}, t.name, el('small', {}, t.dark ? 'Dark' : 'Light'))));
     });
   }
   draw();
-  box.append(el('div', { className: 'row', style: { marginTop: '14px', justifyContent: 'flex-end' } },
-    el('button', { className: 'btn', onclick: function () { scrim.remove(); } }, 'Done')));
-  document.body.append(scrim);
+  document.body.append(pop);
+  if (btn) { const r = btn.getBoundingClientRect(); pop.style.top = (r.bottom + 8) + 'px'; pop.style.right = Math.max(8, window.innerWidth - r.right) + 'px'; }
+  setTimeout(function () { document.addEventListener('pointerdown', away, true); document.addEventListener('keydown', esc, true); const f = pop.querySelector('.theme-opt.on') || pop.querySelector('.theme-opt'); if (f) f.focus(); }, 0);
 }
