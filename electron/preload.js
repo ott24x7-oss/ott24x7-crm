@@ -1,4 +1,7 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+// Electron 32+ removed File.path; resolve a picked File to its disk path here.
+const filePathOf = (f) => (typeof f === 'string' ? f : (f && webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(f) : (f && f.path) || ''));
 
 // Secure bridge exposed to the renderer as window.ott.
 contextBridge.exposeInMainWorld('ott', {
@@ -16,8 +19,8 @@ contextBridge.exposeInMainWorld('ott', {
   // app
   config: () => ipcRenderer.invoke('app:config'),
   translate: (text, tl) => ipcRenderer.invoke('app:translate', { text, tl }),
-  importNumbers: (filePath) => ipcRenderer.invoke('app:importNumbers', filePath),
-  importTable: (filePath) => ipcRenderer.invoke('app:importTable', filePath),
+  importNumbers: (file) => ipcRenderer.invoke('app:importNumbers', filePathOf(file)),
+  importTable: (file) => ipcRenderer.invoke('app:importTable', filePathOf(file)),
   catalogFetch: (url) => ipcRenderer.invoke('catalog:fetch', url),
   catalogImage: (url) => ipcRenderer.invoke('catalog:image', url),
   backupSave: (json) => ipcRenderer.invoke('backup:save', json),

@@ -1200,11 +1200,16 @@ function guessCols(rows) {
   }
   return { width, num, name };
 }
-function columnPickModal(rows, fileName) {
+function columnPickModal(rows, fileName, opts = {}) {
+  const isLink = opts.kind === 'link', withName = !isLink && opts.names !== false;
   return new Promise((resolve) => {
     let settled = false;
     const g = guessCols(rows);
-    const looksHeader = rows.length > 1 && (rows[0] || []).every((v) => !/\d{7,}/.test(String(v || '').replace(/\D/g, '')));
+    if (isLink) {
+      g.num = 0; let best = 0;
+      for (let c = 0; c < g.width; c++) { const h = rows.slice(0, 200).filter((r) => /chat\.whatsapp\.com\//i.test(String(r[c] || ''))).length; if (h > best) { best = h; g.num = c; } }
+    }
+    const looksHeader = rows.length > 1 && (rows[0] || []).every((v) => !/\d{7,}/.test(String(v || '').replace(/\D/g, '')) && !/chat\.whatsapp\.com\//i.test(String(v || '')));
     const hdr = el('input', { type: 'checkbox', checked: looksHeader });
     const colName = (i) => { const h = hdr.checked ? String((rows[0] || [])[i] || '').trim() : ''; return `Column ${String.fromCharCode(65 + (i % 26))}${i >= 26 ? Math.floor(i / 26) : ''}${h ? ' — ' + h.slice(0, 30) : ''}`; };
     const numSel = el('select'), nameSel = el('select');
@@ -1223,9 +1228,15 @@ function columnPickModal(rows, fileName) {
       const ni = +numSel.value, mi = +nameSel.value;
       const out = []; let bad = 0;
       for (const r of rows.slice(hdr.checked ? 1 : 0)) {
+        if (isLink) {
+          const m = String(r[ni] == null ? '' : r[ni]).match(/https?:\/\/chat\.whatsapp\.com\/[A-Za-z0-9_-]+/i);
+          if (m) out.push(m[0]); else bad++;
+          continue;
+        }
         const d = String(r[ni] == null ? '' : r[ni]).replace(/\D/g, '');
         if (d.length < 7 || d.length > 15) { bad++; continue; }
-        const nm = mi >= 0 ? String(r[mi] == null ? '' : r[mi]).replace(/[,\t;|\r\n]+/g, ' ').trim() : '';
+        let nm = withName && mi >= 0 ? String(r[mi] == null ? '' : r[mi]).replace(/[,\t;|\r\n]+/g, ' ').trim() : '';
+        if (/^[\s+\d\-().]+$/.test(nm)) nm = ''; // a phone number in the name column is not a name
         out.push(nm ? `${d}, ${nm}` : d);
       }
       return { out, bad };
@@ -1234,15 +1245,15 @@ function columnPickModal(rows, fileName) {
       const { out, bad } = build();
       prev.innerHTML = '';
       out.slice(0, 5).forEach((l) => prev.append(el('div', {}, l)));
-      info.textContent = `${out.length} numbers ready${bad ? ` · ${bad} rows skipped (no valid number)` : ''}`;
+      info.textContent = `${out.length} ${isLink ? 'links' : 'numbers'} ready${bad ? ` · ${bad} rows skipped (no valid ${isLink ? 'link' : 'number'})` : ''}`;
     }
     hdr.onchange = fill; numSel.onchange = paint; nameSel.onchange = paint;
     const done = (v) => { if (settled) return; settled = true; scrim.remove(); resolve(v); };
     const box = el('div', { className: 'modal-box', style: { width: 'min(460px, 92vw)' } },
       el('h3', {}, 'Import ' + (fileName || 'file')),
       el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, hdr, 'First row is column headings'),
-      lbl('Phone number column', numSel),
-      lbl('Name column (fills [NAME] in the message)', nameSel),
+      lbl(isLink ? 'Invite link column' : 'Phone number column', numSel),
+      withName ? lbl('Name column (fills [NAME] in the message)', nameSel) : '',
       el('div', { className: 'lbl-text' }, 'Preview'), prev, info,
       el('div', { className: 'row' },
         el('button', { className: 'btn ghost', onclick: () => done(null) }, 'Cancel'),
@@ -1252,22 +1263,23 @@ function columnPickModal(rows, fileName) {
     fill();
   });
 }
-function importTableBtn(target) {
+function importTableBtn(target, opts = {}) {
   const inp = el('input', { type: 'file', accept: '.csv,.txt,.xlsx,.xls', style: { display: 'none' }, onchange: async (e) => {
     const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-    const r = ott.importTable ? await ott.importTable(f.path) : null;
-    if (!r || !r.ok) {
+    const r = ott.importTable ? await ott.importTable(f) : null;
+    if ((!r || !r.ok) && opts.kind !== 'link') {
       // Older main process (no table reader): fall back to the plain number import.
-      const r2 = await ott.importNumbers(f.path);
-      if (!r2.ok) return toast((r && r.err) || 'Import failed', 'err');
+      const r2 = await ott.importNumbers(f);
+      if (!r2 || !r2.ok) return toast((r && r.err) || 'Import failed', 'err');
       const cur = target.value.trim(); target.value = (cur ? cur + '\n' : '') + r2.numbers.join('\n'); target.dispatchEvent(new Event('input'));
       return toast(`Imported ${r2.numbers.length} numbers`);
     }
+    if (!r || !r.ok) return toast((r && r.err) || 'Import failed', 'err');
     if (!r.rows.length) return toast('That file is empty', 'err');
-    const lines = await columnPickModal(r.rows, f.name);
+    const lines = await columnPickModal(r.rows, f.name, opts);
     if (!lines) return;
     const cur = target.value.trim(); target.value = (cur ? cur + '\n' : '') + lines.join('\n'); target.dispatchEvent(new Event('input'));
-    toast(`Imported ${lines.length} numbers${lines.some((l) => l.includes(',')) ? ' with names' : ''}`);
+    toast(`Imported ${lines.length} ${opts.kind === 'link' ? 'links' : 'numbers'}${lines.some((l) => l.includes(', ')) ? ' with names' : ''}`);
   } });
   const wrap = el('span', {}); wrap.append(el('button', { type: 'button', className: 'btn ghost small', onclick: () => inp.click() }, 'Import CSV / Excel'), inp);
   return wrap;
@@ -4481,7 +4493,7 @@ RENDER.grouputils = (b) => {
     const delay = el('input', { type: 'number', value: '8', min: '3', style: { maxWidth: '90px' } });
     const out = el('div', { className: 'log' });
     box.append(el('div', { className: 'fp-note' }, 'Joins each group invite link with a delay. Keep the delay high to stay safe.'),
-      lbl('Invite links', links), el('div', { className: 'row' }, importBtn(links), lbl('Delay (s)', delay)),
+      lbl('Invite links', links), el('div', { className: 'row' }, importBtn(links, { kind: 'link' }), lbl('Delay (s)', delay)),
       el('div', { className: 'row' }, el('button', { className: 'btn primary', onclick: run }, 'Join groups'), el('button', { className: 'btn ghost', onclick: () => bgTasks.grouputils && bgTasks.grouputils.stop() }, 'Stop')), out);
     async function run() {
       const list = links.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -4575,17 +4587,8 @@ RENDER.guard = (b) => {
 };
 
 // ================= import & attach builders =================
-function importBtn(target) {
-  const inp = el('input', { type: 'file', accept: '.csv,.txt,.xlsx,.xls', style: { display: 'none' }, onchange: async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    const r = await ott.importNumbers(f.path);
-    if (r.ok) { const cur = target.value.trim(); target.value = (cur ? cur + '\n' : '') + r.numbers.join('\n'); target.dispatchEvent(new Event('input')); toast(`Imported ${r.numbers.length} numbers`); }
-    else toast('Import failed', 'err');
-    e.target.value = '';
-  } });
-  const wrap = el('span', {}); wrap.append(el('button', { className: 'btn ghost small', onclick: () => inp.click() }, 'Import CSV / Excel'), inp);
-  return wrap;
-}
+// Every "Import CSV / Excel" button uses the column picker. Panels that only take numbers get no name column.
+function importBtn(target, opts = {}) { return importTableBtn(target, { names: false, ...opts }); }
 // Attach an image/video/document; returns {node, get()}.
 function attachControl(accept) {
   let file = null;
