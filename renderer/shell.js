@@ -4,6 +4,8 @@
 
 (function () {
   const DAY = 86400000;
+  const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+  const KEY_LABEL = IS_MAC ? '\u2318K' : 'Ctrl+K';
   const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.getTime(); };
   const fmtWhen = (ts) => {
     const d = new Date(ts); const now = new Date();
@@ -122,7 +124,7 @@
     }
 
     // Quick actions
-    b.append(el('div', { className: 'fp-sec' }, 'Quick actions', el('span', {}, 'Press Ctrl+K to jump to any feature')));
+    b.append(el('div', { className: 'fp-sec' }, 'Quick actions', el('span', {}, 'Press ' + KEY_LABEL + ' to jump to any feature')));
     const qa = el('div', { className: 'hm-actions' });
     [['broadcast', 'New broadcast'], ['autoreply', 'Bot rules'], ['quick', 'Quick replies'], ['invoice', 'Create invoice'], ['leads', 'Leads'], ['schedule', 'Schedule']]
       .forEach(([id, n]) => { const f = featureById(id); if (f) qa.append(el('button', { type: 'button', className: 'hm-act', onclick: () => open(id) }, svg(f.icon), n)); });
@@ -193,6 +195,11 @@
   window.addEventListener('DOMContentLoaded', () => {
     const b = document.getElementById('cmdkBtn');
     if (b) b.addEventListener('click', openPalette);
+    if (IS_MAC) {
+      document.documentElement.classList.add('is-mac');
+      if (b) b.title = 'Search features (\u2318K)';
+      const k = b && b.querySelector('kbd'); if (k) k.textContent = '\u2318K';
+    }
     const lic = document.querySelector('.lic-pill');
     if (lic) lic.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); lic.click(); } });
     const v = document.getElementById('verBadge');
