@@ -4087,7 +4087,11 @@ function startScheduler() {
   if (schedulerStarted) return; schedulerStarted = true;
   setInterval(() => {
     const now = Date.now();
-    for (const job of store.get('ott_schedule', [])) if (job.status === 'pending' && new Date(job.when).getTime() <= now) { setJobStatus('ott_schedule', job.id, 'sending'); runSchedule(job); }
+    for (const job of store.get('ott_schedule', [])) {
+      const due = job.status === 'pending' && new Date(job.when).getTime() <= now;
+      const orphan = job.status === 'sending' && !_schedRunning.has(job.id);  // app closed mid-send
+      if (due || orphan) { setJobStatus('ott_schedule', job.id, 'sending'); runSchedule(job); }
+    }
     for (const r of store.get('ott_reminders', [])) if (r.status === 'pending' && new Date(r.when).getTime() <= now) { setJobStatus('ott_reminders', r.id, 'firing'); fireReminder(r); }
     autopostTick();
     gbTick();
@@ -4164,11 +4168,57 @@ async function waExecOnTimed(accId, expr) {
   } catch (e) { return { ok: false, err: String(e) }; } finally { clearTimeout(timer); }
 }
 function setJobStatus(key, id, status, extra) { const arr = store.get(key, []); const j = arr.find(x => x.id === id); if (j) { j.status = status; if (extra) Object.assign(j, extra); store.set(key, arr); } }
+// A scheduled broadcast keeps its place (job.idx) so it can pause, stop at a daily limit
+// and carry on later. Older jobs without idx/dailyLimit start at 0 with no limit.
+const _schedRunning = new Set();
+let _schedRedraw = null;   // set by the open Schedule panel; redraws only its list
+function schedRedraw() { try { if (_schedRedraw) _schedRedraw(); refreshRailBadges(); } catch (_) {} }
+function schedHourKey(t) { const d = new Date(t); return schedDayKey(t) + ' ' + d.getHours(); }
+function schedDayKey(t) { const d = new Date(t); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+function schedNextDay(job) {
+  // Same clock time as the original schedule, on the next calendar day.
+  const base = new Date(job.firstWhen || job.when); const n = new Date(); n.setDate(n.getDate() + 1);
+  n.setHours(base.getHours(), base.getMinutes(), 0, 0); return n.toISOString();
+}
+function schedPatch(id, patch) { const arr = store.get('ott_schedule', []); const j = arr.find(x => x.id === id); if (!j) return null; Object.assign(j, patch); store.set('ott_schedule', arr); return j; }
 async function runSchedule(job) {
-  if (!(await isConnectedOn(job.accId))) { setJobStatus('ott_schedule', job.id, 'failed'); toast(`Scheduled broadcast failed: ${job.accName} not linked`, 'err'); refreshPanel('schedule'); return; }
-  let ok = 0, fail = 0;
-  for (const n of job.numbers) { const r = await sendTextOn(job.accId, n, job.message); r.ok ? ok++ : fail++; await sleep((job.delayMin + Math.random() * (job.delayMax - job.delayMin)) * 1000); }
-  setJobStatus('ott_schedule', job.id, 'sent', { ok, fail }); toast(`Scheduled broadcast sent: ${ok}/${job.numbers.length}`); refreshPanel('schedule');
+  if (_schedRunning.has(job.id)) return;
+  _schedRunning.add(job.id);
+  try {
+    if (!(await isConnectedOn(job.accId))) { schedPatch(job.id, { status: 'failed', note: 'account not linked' }); toast(`Scheduled broadcast failed: ${job.accName} not linked`, 'err'); schedRedraw(); return; }
+    schedRedraw();
+    for (;;) {
+      const j = store.get('ott_schedule', []).find(x => x.id === job.id);
+      if (!j || j.status !== 'sending') break;                   // paused, edited or cancelled
+      const idx = j.idx || 0;
+      if (idx >= j.numbers.length) {
+        schedPatch(j.id, { status: 'sent', note: '' });
+        toast(`Scheduled broadcast sent: ${j.ok || 0}/${j.numbers.length + (j.prevSent || 0)}`); break;
+      }
+      const today = schedDayKey(Date.now());
+      const dayCount = j.dayKey === today ? (j.dayCount || 0) : 0;
+      if (j.dailyLimit > 0 && dayCount >= j.dailyLimit) {
+        const next = schedNextDay(j);
+        schedPatch(j.id, { status: 'pending', when: next, dayKey: today, dayCount, note: `daily limit ${j.dailyLimit} reached` });
+        toast(`Daily limit reached — the rest goes out ${new Date(next).toLocaleString()}`); break;
+      }
+      const hour = schedHourKey(Date.now());
+      const hourCount = j.hourKey === hour ? (j.hourCount || 0) : 0;
+      if (j.hourlyLimit > 0 && hourCount >= j.hourlyLimit) {
+        // Next clock hour, a few random minutes in, so sends do not land on the same minute every hour.
+        const n = new Date(); n.setHours(n.getHours() + 1, 1 + Math.floor(Math.random() * 15), 0, 0);
+        schedPatch(j.id, { status: 'pending', when: n.toISOString(), hourKey: hour, hourCount, dayKey: today, dayCount, note: `hourly limit ${j.hourlyLimit} reached` });
+        break;
+      }
+      const r = await sendTextOn(j.accId, j.numbers[idx], j.message);
+      const cur = store.get('ott_schedule', []).find(x => x.id === job.id);
+      if (!cur) break;
+      // Count the send even if the user paused meanwhile; the pause applies before the next number.
+      schedPatch(cur.id, { idx: idx + 1, ok: (cur.ok || 0) + (r.ok ? 1 : 0), fail: (cur.fail || 0) + (r.ok ? 0 : 1), dayKey: today, dayCount: dayCount + 1, hourKey: hour, hourCount: hourCount + 1 });
+      schedRedraw();
+      if (idx + 1 < cur.numbers.length) await sleep((cur.delayMin + Math.random() * Math.max(0, cur.delayMax - cur.delayMin)) * 1000);
+    }
+  } finally { _schedRunning.delete(job.id); schedRedraw(); }
 }
 async function fireReminder(r) {
   // Optional WhatsApp send is still supported, but a reminder is now primarily an alarm.
@@ -4290,35 +4340,96 @@ RENDER.schedule = (b) => {
   const msg = el('textarea', { placeholder: 'Message · {a|b} spin, signature auto-appended' });
   const when = el('input', { type: 'datetime-local' });
   const dMin = el('input', { type: 'number', value: '4', min: '1' }); const dMax = el('input', { type: 'number', value: '9', min: '1' });
+  // Safe defaults for a WhatsApp account: 2 per hour, 35 per day. 0 turns a limit off.
+  const limit = el('input', { type: 'number', value: '35', min: '0', placeholder: '0 = no limit' });
+  const hourly = el('input', { type: 'number', value: '2', min: '0', placeholder: '0 = no limit' });
   // Arrived from the in-chat widget: prefill the customer so only the message is left to write.
   if (pendingChatAction && pendingChatAction.op === 'later') {
     numbers.value = pendingChatAction.number;
     setTimeout(() => msg.focus(), 0);
     pendingChatAction = null;
   }
+  let editId = null;   // id of the job being edited, or null when creating
+  const localInput = (iso) => { const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+  const title = el('div', { className: 'muted', style: { fontSize: '12px', fontWeight: '600', display: 'none' } });
+  const cancelEdit = el('button', { className: 'btn ghost', style: { display: 'none' }, onclick: () => resetForm() }, 'Cancel edit');
+  const saveBtn = el('button', { className: 'btn primary', onclick: () => save() }, 'Schedule broadcast');
+  const resetForm = () => {
+    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2';
+    saveBtn.textContent = 'Schedule broadcast'; cancelEdit.style.display = 'none'; title.style.display = 'none';
+  };
+  const startEdit = (j) => {
+    // A running job must be paused first so the send loop and the edit cannot race.
+    if (j.status === 'sending') return toast('Pause it first, then edit', 'err');
+    editId = j.id;
+    numbers.value = j.numbers.slice(j.idx || 0).join('\n');   // only the numbers not sent yet
+    msg.value = j.message; when.value = localInput(j.when);
+    dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0);
+    title.textContent = (j.idx ? `Editing — ${j.idx} already sent, ${j.numbers.length - j.idx} left` : 'Editing scheduled broadcast');
+    title.style.display = ''; saveBtn.textContent = 'Save changes'; cancelEdit.style.display = '';
+    b.scrollTop = 0; msg.focus();
+  };
+  const save = () => {
+    const nums = numbers.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (!nums.length) return toast('Add numbers', 'err'); if (!msg.value.trim()) return toast('Write a message', 'err');
+    if (!when.value) return toast('Pick a date & time', 'err'); const t = new Date(when.value).getTime();
+    if (isNaN(t)) return toast('Pick a valid time', 'err');
+    const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9), lim = Math.max(0, Math.floor(+limit.value || 0)), hlim = Math.max(0, Math.floor(+hourly.value || 0));
+    const jobs = store.get('ott_schedule', []);
+    if (editId) {
+      const j = jobs.find(x => x.id === editId);
+      if (!j) { resetForm(); draw(); return toast('That schedule no longer exists', 'err'); }
+      if (j.status === 'sending') return toast('It started sending — pause it first', 'err');
+      // Already-sent numbers are folded into prevSent so the list holds only what is left.
+      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, note: '' });
+      if (j.status !== 'paused') j.status = 'pending';
+      store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw();
+      return toast(t <= Date.now() && j.status === 'pending' ? 'Saved — sending starts in a few seconds' : 'Changes saved');
+    }
+    if (t <= Date.now()) return toast('Pick a future time', 'err');
+    jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, idx: 0, status: 'pending', ok: null });
+    store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw(); toast('Broadcast scheduled');
+  };
   const list = el('div', { className: 'rules' });
   const draw = () => {
     list.innerHTML = ''; const jobs = store.get('ott_schedule', []).filter(j => j.accId === activeId).reverse();
     if (!jobs.length) list.append(emptyState('Nothing scheduled', 'Write a message once and let it go out later — even while you are busy.',
       [['Follow-up', 'Hi! Just following up on your enquiry. Shall I share the details?'], ['Festival offer', '🎉 Festival offer: flat 10% off this week only. Reply YES to book.'], ['Payment reminder', 'Gentle reminder: your payment is due. Please ignore if already paid. Thank you!']]
         .map(([n, t]) => el('button', { type: 'button', className: 'btn small', onclick: () => { msg.value = t; numbers.focus(); toast('Template filled — add numbers and a time'); } }, '＋ ' + n))));
-    jobs.forEach(j => list.append(el('div', { className: 'qr-item' },
-      el('div', { className: 'txt' }, el('b', {}, new Date(j.when).toLocaleString()),
-        el('div', { className: 'muted', style: { fontSize: '12px' } }, `${j.numbers.length} recipients · ${j.status}${j.ok != null ? ` (${j.ok} sent)` : ''}`)),
-      el('button', { className: 'btn small ghost', onclick: () => { store.set('ott_schedule', store.get('ott_schedule', []).filter(x => x.id !== j.id)); draw(); } }, j.status === 'pending' ? 'Cancel' : 'Remove'))));
+    jobs.forEach(j => {
+      const total = j.numbers.length + (j.prevSent || 0), done = (j.idx || 0) + (j.prevSent || 0);
+      const today = j.dayKey === schedDayKey(Date.now()) ? (j.dayCount || 0) : 0;
+      const bits = [`${total} recipients`, j.status];
+      if (done) bits.push(`${done}/${total} done${j.ok != null ? ` · ${j.ok} sent` : ''}`); else if (j.ok != null) bits.push(`${j.ok} sent`);
+      if (j.hourlyLimit > 0) bits.push(`max ${j.hourlyLimit}/hour`);
+      if (j.dailyLimit > 0) bits.push(`max ${j.dailyLimit}/day · today ${today}`);
+      if (j.note) bits.push(j.note);
+      const btn = (label, fn, cls) => el('button', { className: 'btn small ' + (cls || 'ghost'), onclick: fn }, label);
+      const acts = [];
+      if (j.status === 'pending' || j.status === 'sending') acts.push(btn('Pause', () => { schedPatch(j.id, { status: 'paused' }); draw(); toast(j.status === 'sending' ? 'Pausing after the current message' : 'Paused'); }));
+      if (j.status === 'paused' || (j.status === 'failed' && (j.idx || 0) < j.numbers.length)) acts.push(btn('Resume', () => {
+        schedPatch(j.id, { status: 'pending', note: '' }); draw();
+        toast(new Date(j.when).getTime() <= Date.now() ? 'Resumed — sending starts in a few seconds' : 'Resumed — sends at ' + new Date(j.when).toLocaleString());
+      }, ''));
+      if (j.status === 'pending' || j.status === 'paused' || j.status === 'failed') acts.push(btn('Edit', () => startEdit(j)));
+      acts.push(btn(j.status === 'sent' ? 'Remove' : 'Cancel', async () => {
+        if (j.status !== 'sent' && j.status !== 'failed' && !(await confirmModal('Cancel this schedule?', 'Numbers not sent yet will not get the message.', 'Cancel schedule'))) return;
+        store.set('ott_schedule', store.get('ott_schedule', []).filter(x => x.id !== j.id)); if (editId === j.id) resetForm(); draw(); schedRedraw();
+      }));
+      list.append(el('div', { className: 'qr-item' },
+        el('div', { className: 'txt' }, el('b', {}, new Date(j.when).toLocaleString()),
+          el('div', { className: 'muted', style: { fontSize: '12px' } }, bits.join(' · '))),
+        ...acts));
+    });
   };
-  b.append(el('div', { className: 'fp-note' }, 'Schedules a broadcast on THIS account. Fires only while the app stays open.'),
+  _schedRedraw = () => { if (list.isConnected) draw(); else _schedRedraw = null; };
+  b.append(el('div', { className: 'fp-note' }, 'Schedules a broadcast on THIS account. Fires only while the app stays open. Pause any time. Hourly and daily limits spread the sends out to keep the account safe.'),
+    title,
     lbl('Numbers', numbers), el('div', { className: 'row' }, importBtn(numbers)), lbl('Message', msg),
     el('div', { className: 'row' }, lbl('Send at', when), lbl('Delay min', dMin), lbl('Delay max', dMax)),
-    el('button', { className: 'btn primary', onclick: () => {
-      const nums = numbers.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (!nums.length) return toast('Add numbers', 'err'); if (!msg.value.trim()) return toast('Write a message', 'err');
-      if (!when.value) return toast('Pick a date & time', 'err'); const t = new Date(when.value).getTime();
-      if (isNaN(t) || t <= Date.now()) return toast('Pick a future time', 'err');
-      const jobs = store.get('ott_schedule', []);
-      jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
-      store.set('ott_schedule', jobs); numbers.value = msg.value = ''; draw(); toast('Broadcast scheduled');
-    } }, 'Schedule broadcast'),
+    el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit)),
+    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. 0 = no limit.'),
+    el('div', { className: 'row' }, saveBtn, cancelEdit),
     el('div', { style: { borderTop: '1px solid var(--line)', margin: '4px 0' } }), list);
   draw();
 };
