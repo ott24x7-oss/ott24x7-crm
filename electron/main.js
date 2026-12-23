@@ -136,26 +136,70 @@ ipcMain.handle('app:importNumbers', async (_e, filePath) => {
     const size = fs.statSync(filePath).size;
     if (size > MAX) return { ok: false, err: 'File is too large (max 25 MB).' };
 
-    return await new Promise((resolve) => {
-      let settled = false;
-      const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
-      let worker;
-      try {
-        worker = new Worker(path.join(__dirname, 'xlsx-worker.js'), {
-          workerData: { filePath },
-          resourceLimits: { maxOldGenerationSizeMb: 512 },
-        });
-      } catch (e) {
-        return finish({ ok: false, err: String((e && e.message) || e) });
-      }
-      const timer = setTimeout(() => {
-        try { worker.terminate(); } catch (_) {}
-        finish({ ok: false, err: 'That file took too long to read and was stopped.' });
-      }, 20000);
-      worker.on('message', (msg) => { clearTimeout(timer); try { worker.terminate(); } catch (_) {} finish(msg); });
-      worker.on('error', (err) => { clearTimeout(timer); finish({ ok: false, err: String((err && err.message) || err) }); });
-      worker.on('exit', () => { clearTimeout(timer); finish({ ok: false, err: 'Could not read that file.' }); });
-    });
+    return await runXlsxWorker(filePath, 'numbers');
+  } catch (e) {
+    return { ok: false, err: String((e && e.message) || e) };
+  }
+});
+
+// Parse a spreadsheet in a sandboxed worker with a hard timeout (see xlsx-worker.js).
+function runXlsxWorker(filePath, mode) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    let worker;
+    try {
+      worker = new Worker(path.join(__dirname, 'xlsx-worker.js'), {
+        workerData: { filePath, mode },
+        resourceLimits: { maxOldGenerationSizeMb: 512 },
+      });
+    } catch (e) {
+      return finish({ ok: false, err: String((e && e.message) || e) });
+    }
+    const timer = setTimeout(() => {
+      try { worker.terminate(); } catch (_) {}
+      finish({ ok: false, err: 'That file took too long to read and was stopped.' });
+    }, 20000);
+    worker.on('message', (msg) => { clearTimeout(timer); try { worker.terminate(); } catch (_) {} finish(msg); });
+    worker.on('error', (err) => { clearTimeout(timer); finish({ ok: false, err: String((err && err.message) || err) }); });
+    worker.on('exit', () => { clearTimeout(timer); finish({ ok: false, err: 'Could not read that file.' }); });
+  });
+}
+
+// Split CSV / TSV text into rows. Handles quoted cells; the delimiter is whichever of
+// , ; tab | appears most in the first lines.
+function parseDelimited(text, maxRows = 20000, maxCols = 50) {
+  const head = text.slice(0, 4000);
+  const delim = [',', ';', '\t', '|'].map((d) => [d, head.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length && rows.length < maxRows; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c;
+    } else if (c === '"' && !cell) q = true;
+    else if (c === delim) { row.push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      if (row.some((x) => x.trim())) rows.push(row.slice(0, maxCols).map((x) => x.trim().slice(0, 200)));
+      row = [];
+    } else cell += c;
+  }
+  row.push(cell);
+  if (rows.length < maxRows && row.some((x) => x.trim())) rows.push(row.slice(0, maxCols).map((x) => x.trim().slice(0, 200)));
+  return rows;
+}
+
+// Import a .csv / .txt / .xlsx / .xls file as rows of cells, for the column picker.
+ipcMain.handle('app:importTable', async (_e, filePath) => {
+  try {
+    const ext = path.extname(filePath || '').toLowerCase();
+    const MAX = 25 * 1024 * 1024;
+    if (fs.statSync(filePath).size > MAX) return { ok: false, err: 'File is too large (max 25 MB).' };
+    if (ext !== '.xlsx' && ext !== '.xls') {
+      return { ok: true, rows: parseDelimited(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) };
+    }
+    return await runXlsxWorker(filePath, 'table');
   } catch (e) {
     return { ok: false, err: String((e && e.message) || e) };
   }

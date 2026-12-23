@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('ott', {
   config: () => ipcRenderer.invoke('app:config'),
   translate: (text, tl) => ipcRenderer.invoke('app:translate', { text, tl }),
   importNumbers: (filePath) => ipcRenderer.invoke('app:importNumbers', filePath),
+  importTable: (filePath) => ipcRenderer.invoke('app:importTable', filePath),
   catalogFetch: (url) => ipcRenderer.invoke('catalog:fetch', url),
   catalogImage: (url) => ipcRenderer.invoke('catalog:image', url),
   backupSave: (json) => ipcRenderer.invoke('backup:save', json),

@@ -17,7 +17,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_quick', 'ott_offers', 'ott_leads', 'ott_lead_seqs',
   'ott_invoice_cfg', 'ott_invoices', 'ott_invoice_items',
   'ott_reminders', 'ott_schedule', 'ott_memberadd', 'ott_sig', 'ott_notes', 'ott_books', 'ott_deals', 'ott_deal_cfg',
-  'ott_msg_sound', 'ott_gb'];
+  'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs'];
 const store = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set: (k, v) => {
@@ -798,6 +798,38 @@ async function pollTick() {
   }
 }
 
+// ================= background tasks for panels =================
+// Long jobs in a panel (number check, group post/leave/join/destroy, extractors) keep running
+// when the panel is closed, another panel is opened or the app is minimised; only Stop ends
+// them. Each task is pinned to the account it started on, so switching account tabs mid-run
+// does not move the work to another number.
+const bgTasks = {};
+const bgStash = {};
+function bgBegin(fid, host, title) {
+  if (bgTasks[fid]) { toast('Already running — press Stop first', 'err'); return null; }
+  const t = { fid, acc: activeId, stopped: false, card: null };
+  t.exec = (expr) => waExecOn(t.acc, expr);
+  t.stop = () => { if (t.stopped) return; t.stopped = true; if (t.card) { t.card.querySelector('button').disabled = true; t.card.querySelector('.bg-card-title').textContent = 'Stopping…'; } };
+  if (host) {
+    t.card = el('div', { className: 'bg-card', role: 'status' },
+      el('div', { className: 'bg-card-head' }, el('i', { className: 'bc-pulse', 'aria-hidden': 'true' }),
+        el('span', { className: 'bg-card-title grow' }, (title || 'Running') + ' on ' + (accLabel(t.acc) || 'this account')),
+        el('button', { type: 'button', className: 'btn small danger', onclick: () => t.stop() }, 'Stop')),
+      el('div', { className: 'muted small' }, 'Keeps going if you close this panel or minimise the app.'));
+    host.prepend(t.card);
+  }
+  bgTasks[fid] = t; refreshRailBadges();
+  return t;
+}
+function bgEnd(t) {
+  if (!t) return;
+  if (t.card) t.card.remove();
+  if (bgTasks[t.fid] === t) delete bgTasks[t.fid];
+  refreshRailBadges();
+}
+// Sleep that wakes early when the task is stopped.
+async function bgSleep(t, ms) { const end = Date.now() + ms; while (!t.stopped && Date.now() < end) await sleep(Math.min(300, end - Date.now())); }
+
 // ================= feature rail + panel =================
 let pendingChatFilter = null;
 function railGroupOf(id) {
@@ -813,6 +845,8 @@ function togglePin(id) {
 }
 // Live badges: bot running on this account, pending scheduled jobs.
 function railBadge(id) {
+  if (bgTasks[id]) return el('span', { className: 'rail-dot', title: 'Running in the background', 'aria-label': 'Running' });
+  if (id === 'broadcast' && accounts.some((a) => bcRunning(a.id))) return el('span', { className: 'rail-dot', title: 'Broadcast sending', 'aria-label': 'Broadcast sending' });
   if (id === 'autoreply' && activeId && store.get(`ott_ar_${activeId}`, {}).on) return el('span', { className: 'rail-dot', title: 'Bot is ON', 'aria-label': 'Bot is on' });
   if (id === 'schedule') {
     const n = store.get('ott_schedule', []).filter((j) => j.status === 'pending' && (!activeId || j.accId === activeId)).length;
@@ -917,9 +951,20 @@ function openFeature(f) {
   document.querySelectorAll('.rail-item').forEach(x => x.classList.toggle('active', x.dataset.fid === f.id));
   $('#fpTitle').textContent = f.name;
   const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' ? '' : accLabel(activeId);
-  const body = $('#fpBody'); body.innerHTML = '';
+  const body = $('#fpBody');
+  // A panel whose job is still running keeps its exact screen (log, progress, Stop): it is
+  // parked when another panel opens and put back when you return, instead of re-rendered.
+  const prevFid = body.dataset.fid;
+  if (prevFid && bgTasks[prevFid] && !bgStash[prevFid]) {
+    const keep = document.createDocumentFragment();
+    while (body.firstChild) keep.append(body.firstChild);
+    bgStash[prevFid] = keep;
+  }
+  body.innerHTML = '';
   body.scrollTop = 0;
-  (RENDER[f.id] || renderSoon)(body, f);
+  body.dataset.fid = f.id;
+  if (bgStash[f.id]) { body.append(bgStash[f.id]); delete bgStash[f.id]; }
+  else (RENDER[f.id] || renderSoon)(body, f);
   const wide = WIDE_FEATURES.has(f.id);
   panel.classList.toggle('fp-wide', wide);
   panel.dataset.wide = String(wide);
@@ -1010,29 +1055,336 @@ async function sendMedia(number, dataUrl, caption, filename) {
   try { return await waExec(expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 
+// ================= broadcast job engine =================
+// A broadcast runs here, outside the panel, so closing, reopening or minimising never
+// touches it — only Stop does. One job per WhatsApp account, pinned to the account it
+// started on (switching tabs mid-run no longer changes the sender), and saved after every
+// message so a stop, crash or restart can resume from the first number not yet sent.
+const BC_KEY = 'ott_bcast_jobs';
+const AUD_KEY = 'ott_audiences';
+const SENT_LOG_KEY = 'ott_sent_log';
+const bcLive = {};
+const bcSubs = new Set();
+function bcNotify() { bcSubs.forEach((f) => { try { f(); } catch (_) {} }); try { refreshRailBadges(); } catch (_) {} }
+function bcSave(job) {
+  const all = store.get(BC_KEY, {});
+  const o = {};
+  for (const k of Object.keys(job)) if (k[0] !== '_' && k !== 'file') o[k] = job[k];
+  o.fileName = job.file ? (job.file.name || 'attachment') : (job.fileName || '');
+  all[job.accId] = o;
+  try { store.set(BC_KEY, all); } catch (_) {}
+}
+function bcGet(accId) {
+  if (!accId) return null;
+  if (bcLive[accId]) return bcLive[accId];
+  const s = store.get(BC_KEY, {})[accId];
+  if (!s || !Array.isArray(s.items)) return null;
+  s.res = s.res || {}; s.order = s.order || [];
+  if (s.status === 'running') { s.status = 'paused'; s.note = 'The app was closed while sending. Press Resume to send the rest.'; }
+  bcLive[accId] = s; return s;
+}
+function bcRunning(accId) { const j = bcGet(accId); return !!(j && j.status === 'running'); }
+function bcDrop(accId) { delete bcLive[accId]; const all = store.get(BC_KEY, {}); delete all[accId]; store.set(BC_KEY, all); bcNotify(); }
+function bcSplit(job) {
+  const sent = [], failed = [], pending = [];
+  for (const r of job.items) { const s = job.res[r.jid]; (s === 'ok' ? sent : s ? failed : pending).push(r); }
+  return { sent, failed, pending };
+}
+const bcNeedsFile = (job) => !!job.fileName && !job.file;
+function bcStart(job) {
+  if (bcNeedsFile(job)) { toast('Attach the file again in step 2 to resume — files are not kept after a restart', 'err'); return false; }
+  job.status = 'running'; job.note = ''; bcLive[job.accId] = job; bcSave(job); bcNotify(); bcLoop(job); return true;
+}
+function bcStop(job) {
+  if (!job || job.status !== 'running') return;
+  job.status = 'paused'; job.note = 'Stopped. Press Resume to send the rest.'; job.nextAt = 0; bcSave(job); bcNotify();
+}
+// Numbers this app sent to, with the time — feeds "skip numbers messaged in the last N days".
+function sentLogAdd(jid) {
+  const n = jidNumber(jid); if (!/^\d{7,15}$/.test(n)) return;
+  const log = store.get(SENT_LOG_KEY, {}); log[n] = Date.now();
+  const cut = Date.now() - 60 * 86400000;
+  for (const k of Object.keys(log)) if (log[k] < cut) delete log[k];
+  try { store.set(SENT_LOG_KEY, log); } catch (_) {}
+}
+async function bcLoop(job) {
+  if (job._loop) return; job._loop = true;
+  try {
+    while (job.status === 'running') {
+      const next = job.items.find((r) => !job.res[r.jid]);
+      if (!next) { job.status = 'done'; job.finishedAt = Date.now(); break; }
+      if (!(await isConnectedOn(job.accId))) { job.status = 'paused'; job.note = 'WhatsApp is not linked on ' + (job.accName || 'this account') + '. Reconnect it, then press Resume.'; break; }
+      if (job.status !== 'running') break;
+      const text = personalize(job.message, next);
+      const res = job.file ? await sendMediaToJidOn(job.accId, next.jid, job.file.data, withSignature(text), job.file.name) : await sendToJidOn(job.accId, next.jid, withSignature(text));
+      job.res[next.jid] = res && res.ok ? 'ok' : 'x:' + ((res && res.err) || 'failed');
+      job.order.push(next.jid);
+      if (res && res.ok) sentLogAdd(next.jid);
+      bcSave(job); bcNotify();
+      if (job.status !== 'running' || !job.items.some((r) => !job.res[r.jid])) continue;
+      // Delay is read fresh every time, so changing it while sending takes effect at once.
+      const lo = Math.max(1, +job.dmin || 4), hi = Math.max(lo, +job.dmax || lo);
+      job.nextAt = Date.now() + Math.round((lo + Math.random() * (hi - lo)) * 1000); bcNotify();
+      while (job.status === 'running' && Date.now() < job.nextAt) await sleep(Math.max(50, Math.min(500, job.nextAt - Date.now())));
+      job.nextAt = 0;
+    }
+  } finally {
+    job._loop = false; bcSave(job); bcNotify();
+    const sp = bcSplit(job);
+    try { store.set('ott_ui_last_bcast', { ts: Date.now(), accId: job.accId, accName: job.accName, total: job.items.length, ok: sp.sent.length, fail: sp.failed.length, stopped: job.status !== 'done' }); } catch (_) {}
+    if (job.audienceId) audTouch(job.audienceId, sp.sent.length);
+    if (job.status === 'done') toast(`Broadcast finished: ${sp.sent.length}/${job.items.length} sent`);
+    else if (job.note && job.note.indexOf('WhatsApp') === 0) toast(job.note, 'err');
+  }
+}
+
+// ---- saved audiences ----
+const audList = () => store.get(AUD_KEY, []);
+function audAdd(name, items) {
+  const l = audList();
+  const a = { id: 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, items: items.map((r) => ({ jid: r.jid, name: r.name || '' })), created: Date.now(), lastSentAt: 0, lastSent: 0 };
+  l.push(a); store.set(AUD_KEY, l); return a;
+}
+function audTouch(id, n) { const l = audList(); const a = l.find((x) => x.id === id); if (a) { a.lastSentAt = Date.now(); a.lastSent = n; store.set(AUD_KEY, l); } }
+async function audSaveFlow(items, batches) {
+  if (!items.length) { toast('Add recipients first', 'err'); return 0; }
+  let size = items.length;
+  if (batches) {
+    const v = await promptModal('Split into batches', `${items.length} numbers. How many numbers per batch?`, '100', 'Next');
+    if (!v) return 0;
+    size = Math.floor(Number(v));
+    if (!(size >= 1)) { toast('Enter a number like 100', 'err'); return 0; }
+  }
+  const parts = Math.ceil(items.length / size);
+  const base = await promptModal(parts > 1 ? `Save ${parts} audiences` : 'Save audience', parts > 1 ? `${items.length} numbers in batches of ${size}. Name:` : `${items.length} numbers. Name:`, 'Customers ' + new Date().toLocaleDateString([], { day: 'numeric', month: 'short' }), 'Save');
+  if (!base) return 0;
+  for (let i = 0; i < parts; i++) {
+    const chunk = items.slice(i * size, (i + 1) * size);
+    audAdd(parts > 1 ? `${base} · Part ${i + 1} (${i * size + 1}–${i * size + chunk.length})` : base, chunk);
+  }
+  toast(parts > 1 ? `Saved ${parts} audiences` : 'Audience saved');
+  return parts;
+}
+
+// ---- recipient sources ----
+// Contacts: newer WhatsApp keys many contacts by a privacy LID instead of the phone number,
+// and the old loader dropped every one of those. Read the number the contact model already
+// carries first, then fall back to the resolver.
+const loadContactsExpr = () => `(async()=>{try{${PH_RESOLVER};const c=await WPP.contact.list();var o=[],seen={},hid=0;for(var i=0;i<c.length;i++){var x=c[i];if(!x||!x.id)continue;if(x.id.server==='g.us'||x.id.server==='broadcast'||x.id.server==='newsletter')continue;if(!(x.isMyContact||x.isAddressBookContact))continue;var ph='';try{if(x.phoneNumber&&x.phoneNumber.user)ph=String(x.phoneNumber.user);}catch(e){}if(!ph)ph=await _ph(x.id);if(!ph||!/^[0-9]{7,15}$/.test(ph)){hid++;continue;}if(seen[ph])continue;seen[ph]=1;o.push({jid:ph+'@c.us',name:x.name||x.pushname||x.formattedName||''});}return {list:o,hidden:hid,total:c.length}}catch(e){return {list:[],err:String(e&&e.message||e)}}})()`;
+const loadChatsExpr = () => `(async()=>{try{${PH_RESOLVER};const l=await WPP.chat.list();var o=[],seen={},hid=0;for(var i=0;i<l.length;i++){var c=l[i];if(!c||!c.id)continue;var sv=c.id.server;if(sv==='g.us'||sv==='broadcast'||sv==='newsletter'||c.isGroup)continue;var ph='';try{if(c.contact&&c.contact.phoneNumber&&c.contact.phoneNumber.user)ph=String(c.contact.phoneNumber.user);}catch(e){}if(!ph)ph=await _ph(c.id);if(!ph||!/^[0-9]{7,15}$/.test(ph)){hid++;continue;}if(seen[ph])continue;seen[ph]=1;var ct=c.contact||{};o.push({jid:ph+'@c.us',name:ct.name||ct.pushname||c.name||c.formattedTitle||'',t:(c.t||0)*1000});}return {list:o,hidden:hid}}catch(e){return {list:[],err:String(e&&e.message||e)}}})()`;
+// Which of these numbers got a message from this account since `cutoff` — read from the
+// chats WhatsApp already has loaded, so broadcasts sent before this version count too.
+function recentFromMeExpr(jids, cutoffMs) {
+  const cut = Math.floor(cutoffMs / 1000);
+  return `(async()=>{var out=[];var J=${JSON.stringify(jids)};for(var i=0;i<J.length;i++){try{var c=null;try{c=await WPP.chat.get(J[i]);}catch(e){}if(!c){try{c=WPP.whatsapp.ChatStore.get(WPP.whatsapp.WidFactory.createWid(J[i]));}catch(e){}}if(!c||!c.msgs)continue;var ms=c.msgs.getModelsArray?c.msgs.getModelsArray():(c.msgs.models||[]);for(var k=ms.length-1;k>=0;k--){var m=ms[k];if(!m||!m.t)continue;if(m.t<${cut})break;if(m.id&&m.id.fromMe){out.push(J[i]);break;}}}catch(e){}}return out})()`;
+}
+
+// ---- spreadsheet / CSV import with a column picker ----
+// Returns rows like "919876543210, Ravi" for the numbers box, so the name column fills [NAME].
+function guessCols(rows) {
+  const width = Math.max(0, ...rows.slice(0, 200).map((r) => r.length));
+  let num = -1, best = 0;
+  for (let c = 0; c < width; c++) {
+    let hits = 0;
+    for (const r of rows.slice(0, 200)) { const d = String(r[c] || '').replace(/\D/g, ''); if (d.length >= 7 && d.length <= 15 && /^[\s+\d\-().]+$/.test(String(r[c] || '').trim())) hits++; }
+    if (hits > best) { best = hits; num = c; }
+  }
+  const head = (rows[0] || []).map((h) => String(h || '').toLowerCase());
+  let name = head.findIndex((h, i) => i !== num && /name|naam|customer|contact/.test(h));
+  if (name < 0) {
+    for (let c = 0; c < width; c++) {
+      if (c === num) continue;
+      const vals = rows.slice(1, 50).map((r) => String(r[c] || '').trim()).filter(Boolean);
+      if (vals.length && vals.filter((v) => /[a-z\u0900-\u097f]/i.test(v) && !/@|http/.test(v)).length / vals.length > 0.7) { name = c; break; }
+    }
+  }
+  return { width, num, name };
+}
+function columnPickModal(rows, fileName) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const g = guessCols(rows);
+    const looksHeader = rows.length > 1 && (rows[0] || []).every((v) => !/\d{7,}/.test(String(v || '').replace(/\D/g, '')));
+    const hdr = el('input', { type: 'checkbox', checked: looksHeader });
+    const colName = (i) => { const h = hdr.checked ? String((rows[0] || [])[i] || '').trim() : ''; return `Column ${String.fromCharCode(65 + (i % 26))}${i >= 26 ? Math.floor(i / 26) : ''}${h ? ' — ' + h.slice(0, 30) : ''}`; };
+    const numSel = el('select'), nameSel = el('select');
+    const fill = () => {
+      const nv = numSel.value || String(g.num), mv = nameSel.value || String(g.name);
+      numSel.innerHTML = ''; nameSel.innerHTML = '';
+      nameSel.append(el('option', { value: '-1' }, 'No name column'));
+      for (let i = 0; i < g.width; i++) { numSel.append(el('option', { value: String(i) }, colName(i))); nameSel.append(el('option', { value: String(i) }, colName(i))); }
+      numSel.value = nv >= 0 ? nv : '0'; nameSel.value = mv;
+      if (nameSel.selectedIndex < 0) nameSel.value = '-1';
+      paint();
+    };
+    const prev = el('div', { className: 'imp-prev' });
+    const info = el('div', { className: 'muted small' });
+    const build = () => {
+      const ni = +numSel.value, mi = +nameSel.value;
+      const out = []; let bad = 0;
+      for (const r of rows.slice(hdr.checked ? 1 : 0)) {
+        const d = String(r[ni] == null ? '' : r[ni]).replace(/\D/g, '');
+        if (d.length < 7 || d.length > 15) { bad++; continue; }
+        const nm = mi >= 0 ? String(r[mi] == null ? '' : r[mi]).replace(/[,\t;|\r\n]+/g, ' ').trim() : '';
+        out.push(nm ? `${d}, ${nm}` : d);
+      }
+      return { out, bad };
+    };
+    function paint() {
+      const { out, bad } = build();
+      prev.innerHTML = '';
+      out.slice(0, 5).forEach((l) => prev.append(el('div', {}, l)));
+      info.textContent = `${out.length} numbers ready${bad ? ` · ${bad} rows skipped (no valid number)` : ''}`;
+    }
+    hdr.onchange = fill; numSel.onchange = paint; nameSel.onchange = paint;
+    const done = (v) => { if (settled) return; settled = true; scrim.remove(); resolve(v); };
+    const box = el('div', { className: 'modal-box', style: { width: 'min(460px, 92vw)' } },
+      el('h3', {}, 'Import ' + (fileName || 'file')),
+      el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, hdr, 'First row is column headings'),
+      lbl('Phone number column', numSel),
+      lbl('Name column (fills [NAME] in the message)', nameSel),
+      el('div', { className: 'lbl-text' }, 'Preview'), prev, info,
+      el('div', { className: 'row' },
+        el('button', { className: 'btn ghost', onclick: () => done(null) }, 'Cancel'),
+        el('button', { className: 'btn primary', onclick: () => done(build().out) }, 'Import')));
+    const scrim = el('div', { className: 'modal-scrim', onclick: (e) => { if (e.target === scrim) done(null); } }, box);
+    document.body.append(scrim);
+    fill();
+  });
+}
+function importTableBtn(target) {
+  const inp = el('input', { type: 'file', accept: '.csv,.txt,.xlsx,.xls', style: { display: 'none' }, onchange: async (e) => {
+    const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    const r = ott.importTable ? await ott.importTable(f.path) : null;
+    if (!r || !r.ok) {
+      // Older main process (no table reader): fall back to the plain number import.
+      const r2 = await ott.importNumbers(f.path);
+      if (!r2.ok) return toast((r && r.err) || 'Import failed', 'err');
+      const cur = target.value.trim(); target.value = (cur ? cur + '\n' : '') + r2.numbers.join('\n'); target.dispatchEvent(new Event('input'));
+      return toast(`Imported ${r2.numbers.length} numbers`);
+    }
+    if (!r.rows.length) return toast('That file is empty', 'err');
+    const lines = await columnPickModal(r.rows, f.name);
+    if (!lines) return;
+    const cur = target.value.trim(); target.value = (cur ? cur + '\n' : '') + lines.join('\n'); target.dispatchEvent(new Event('input'));
+    toast(`Imported ${lines.length} numbers${lines.some((l) => l.includes(',')) ? ' with names' : ''}`);
+  } });
+  const wrap = el('span', {}); wrap.append(el('button', { type: 'button', className: 'btn ghost small', onclick: () => inp.click() }, 'Import CSV / Excel'), inp);
+  return wrap;
+}
+
 // ================= feature renderers =================
 const RENDER = {};
 
 RENDER.broadcast = (b) => {
-  let curList = null; // checkList for contacts/groups/members
+  // The panel only shows and steers the job; the sending itself lives in bcLoop above.
+  const accId = activeId;
+  const root = el('div', {});
+  let curList = null; // checkList for contacts/chats/groups/members
   const mode = el('select');
-  [['numbers', 'Numbers (paste / import)'], ['contacts', 'My contacts'], ['groupmembers', 'Group members'], ['groups', 'Send to groups']]
+  [['numbers', 'Numbers (paste / import)'], ['contacts', 'My contacts'], ['chats', 'Chat list'], ['audience', 'Saved audience'], ['groupmembers', 'Group members'], ['groups', 'Send to groups']]
     .forEach(([v, n]) => mode.append(el('option', { value: v }, n)));
-  const numbers = el('textarea', { placeholder: '919876543210\n14155552671', style: { minHeight: '120px', fontFamily: 'JetBrains Mono, monospace' } });
+  const numbers = el('textarea', { placeholder: '919876543210\n14155552671, Ravi', style: { minHeight: '120px', fontFamily: 'JetBrains Mono, monospace' } });
   const gsel = el('select');
+  const audSel = el('select');
   const targetBox = el('div', {});
   const listHolder = () => targetBox.querySelector('#tgtlist');
-  const setList = (items, label) => { curList = checkList(items); const h = listHolder(); if (h) { h.innerHTML = ''; h.append(curList.node); } toast(label); };
-  async function ensureConn() { if (!(await isConnected())) { toast('WhatsApp not linked', 'err'); return false; } return true; }
+  const setList = (items, label, all) => { curList = checkList(items, all ? new Set(items.map((x) => x.jid)) : null); const h = listHolder(); if (h) { h.innerHTML = ''; h.append(curList.node); } if (label) toast(label); paintCount(); };
+  async function ensureConn() { if (!(await isConnectedOn(accId))) { toast('WhatsApp not linked', 'err'); return false; } return true; }
+  const exec = (expr) => waExecOn(accId, expr);
+  const hiddenNote = (r) => r.hidden ? ` · ${r.hidden} hidden (WhatsApp shows no number for them)` : '';
+  const useAsNumbers = (items) => {
+    mode.value = 'numbers'; renderTarget();
+    numbers.value = items.map((r) => r.name ? `${jidNumber(r.jid)}, ${r.name}` : jidNumber(r.jid)).join('\n');
+    paintCount(); go(0, true);
+  };
+  function fillAudiences(sel) {
+    const l = audList(); audSel.innerHTML = '';
+    if (!l.length) audSel.append(el('option', { value: '' }, 'No saved audiences yet'));
+    l.forEach((a) => audSel.append(el('option', { value: a.id }, `${a.name} — ${a.items.length}${a.lastSentAt ? ' · last sent ' + new Date(a.lastSentAt).toLocaleDateString([], { day: 'numeric', month: 'short' }) : ''}`)));
+    if (sel && l.some((a) => a.id === sel)) audSel.value = sel;
+  }
+  const curAudience = () => audList().find((a) => a.id === audSel.value) || null;
 
   function renderTarget() {
     targetBox.innerHTML = ''; curList = null;
-    if (mode.value === 'numbers') { targetBox.append(numbers, el('div', { className: 'row' }, importBtn(numbers))); }
-    else if (mode.value === 'contacts') { targetBox.append(el('button', { className: 'btn small', onclick: async () => { if (!(await ensureConn())) return; const cs = await waExec("(async()=>{try{${PH_RESOLVER};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){var x=c[i];if(!x.isMyContact)continue;var ph=await _ph(x.id);if(!ph)continue;o.push({jid:ph+'@c.us',name:x.name||x.pushname||x.formattedName||''});}return o}catch(e){return[]}})()").catch(() => []); setList(cs, `${cs.length} contacts loaded`); } }, 'Load my contacts'), el('div', { id: 'tgtlist' })); }
-    else if (mode.value === 'groups') { targetBox.append(el('button', { className: 'btn small', onclick: async () => { if (!(await ensureConn())) return; const gs = await waExec("(async()=>{try{const g=await window.__ottListGroups();return g.map(x=>({jid:x.id&&x.id._serialized,name:(x.groupMetadata&&x.groupMetadata.subject)||x.name||x.formattedTitle||''}))}catch(e){return[]}})()").catch(() => []); setList(gs, `${gs.length} groups loaded`); } }, 'Load groups'), el('div', { id: 'tgtlist' })); }
-    else if (mode.value === 'groupmembers') { targetBox.append(el('div', { className: 'row' }, el('button', { className: 'btn small', onclick: async () => { const n = await loadGroupsInto(gsel); if (n) toast(`${n} groups`); } }, 'Load groups')), gsel, el('div', { className: 'row', style: { marginTop: '8px' } }, el('button', { className: 'btn small', onclick: async () => { const gid = gsel.value; if (!gid) return toast('Pick a group', 'err'); const ps = await waExec(`(async()=>{try{${PH_RESOLVER};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);if(ph)o.push({jid:ph+'@c.us',name:''});}return o}catch(e){return[]}})()`).catch(() => []); setList(ps, `${ps.length} members`); } }, 'Load members')), el('div', { id: 'tgtlist' })); }
+    if (mode.value === 'numbers') {
+      targetBox.append(numbers, el('div', { className: 'row' }, importTableBtn(numbers)),
+        el('div', { className: 'fp-note' }, 'One number per line. Add a name after a comma (919876543210, Ravi) and it fills [NAME].'));
+    } else if (mode.value === 'contacts') {
+      targetBox.append(el('button', { className: 'btn small', onclick: async () => {
+        if (!(await ensureConn())) return;
+        const r = await exec(loadContactsExpr()).catch((e) => ({ list: [], err: String(e) }));
+        if (r.err && !r.list.length) return toast('Could not read contacts: ' + r.err, 'err');
+        setList(r.list, `${r.list.length} contacts loaded${hiddenNote(r)}`);
+      } }, 'Load my contacts'), el('div', { id: 'tgtlist' }));
+    } else if (mode.value === 'chats') {
+      targetBox.append(el('button', { className: 'btn small', onclick: async () => {
+        if (!(await ensureConn())) return;
+        const r = await exec(loadChatsExpr()).catch((e) => ({ list: [], err: String(e) }));
+        if (r.err && !r.list.length) return toast('Could not read chats: ' + r.err, 'err');
+        setList(r.list, `${r.list.length} chats loaded${hiddenNote(r)}`);
+      } }, 'Load chat list'), el('div', { className: 'fp-note' }, 'Everyone you have a one-to-one chat with, newest first. Groups are left out.'), el('div', { id: 'tgtlist' }));
+    } else if (mode.value === 'audience') {
+      fillAudiences();
+      const pick = () => { const a = curAudience(); setList(a ? a.items : [], '', true); };
+      audSel.onchange = pick;
+      targetBox.append(audSel, el('div', { className: 'row', style: { marginTop: '8px' } },
+        el('button', { className: 'btn small ghost', onclick: () => { const a = curAudience(); if (a) useAsNumbers(a.items); } }, 'Edit as numbers'),
+        el('button', { className: 'btn small ghost danger', onclick: async () => {
+          const a = curAudience(); if (!a) return;
+          if (!(await confirmModal('Delete audience?', `"${a.name}" (${a.items.length} numbers) will be removed. Your WhatsApp chats are not touched.`, 'Delete'))) return;
+          store.set(AUD_KEY, audList().filter((x) => x.id !== a.id)); fillAudiences(); pick();
+        } }, 'Delete')), el('div', { id: 'tgtlist' }));
+      pick();
+    } else if (mode.value === 'groups') {
+      targetBox.append(el('button', { className: 'btn small', onclick: async () => { if (!(await ensureConn())) return; const gs = await exec("(async()=>{try{const g=await window.__ottListGroups();return g.map(x=>({jid:x.id&&x.id._serialized,name:(x.groupMetadata&&x.groupMetadata.subject)||x.name||x.formattedTitle||''}))}catch(e){return[]}})()").catch(() => []); setList(gs, `${gs.length} groups loaded`); } }, 'Load groups'), el('div', { id: 'tgtlist' }));
+    } else if (mode.value === 'groupmembers') {
+      targetBox.append(el('div', { className: 'row' }, el('button', { className: 'btn small', onclick: async () => { const n = await loadGroupsInto(gsel); if (n) toast(`${n} groups`); } }, 'Load groups')), gsel, el('div', { className: 'row', style: { marginTop: '8px' } }, el('button', { className: 'btn small', onclick: async () => { const gid = gsel.value; if (!gid) return toast('Pick a group', 'err'); const ps = await exec(`(async()=>{try{${PH_RESOLVER};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);if(ph)o.push({jid:ph+'@c.us',name:''});}return o}catch(e){return[]}})()`).catch(() => []); setList(ps, `${ps.length} members`); } }, 'Load members')), el('div', { id: 'tgtlist' }));
+    }
   }
   mode.onchange = renderTarget;
+
+  // ---- skip numbers messaged recently ----
+  const skipOn = el('input', { type: 'checkbox', checked: store.get('ott_bc_skip', { on: false }).on });
+  const skipDays = el('input', { type: 'number', min: '1', max: '60', value: String(store.get('ott_bc_skip', { days: 7 }).days || 7), style: { width: '64px' }, 'aria-label': 'Days' });
+  let chatRecent = new Set(); let chatRecentDays = 0;
+  const saveSkip = () => store.set('ott_bc_skip', { on: skipOn.checked, days: +skipDays.value || 7 });
+  function recentSet() {
+    const days = Math.max(1, +skipDays.value || 7), cut = Date.now() - days * 86400000;
+    const s = new Set();
+    const log = store.get(SENT_LOG_KEY, {});
+    for (const k of Object.keys(log)) if (log[k] >= cut) s.add(k);
+    if (chatRecentDays === days) chatRecent.forEach((n) => s.add(n));
+    return s;
+  }
+  const checkChatsBtn = el('button', { type: 'button', className: 'btn small ghost', onclick: async () => {
+    const all = rawRecipients().filter((r) => /@c\.us$/.test(r.jid));
+    if (!all.length) return toast('Add recipients first', 'err');
+    if (!(await ensureConn())) return;
+    const days = Math.max(1, +skipDays.value || 7);
+    checkChatsBtn.disabled = true; checkChatsBtn.textContent = 'Checking…';
+    try {
+      const got = await exec(recentFromMeExpr(all.map((r) => r.jid), Date.now() - days * 86400000)).catch(() => []);
+      chatRecent = new Set((got || []).map(jidNumber)); chatRecentDays = days;
+      skipOn.checked = true; saveSkip();
+      toast(`${chatRecent.size} of ${all.length} were messaged in the last ${days} days`);
+    } finally { checkChatsBtn.disabled = false; checkChatsBtn.textContent = 'Check WhatsApp chats'; paintCount(); }
+  } }, 'Check WhatsApp chats');
+  const removeRecentBtn = el('button', { type: 'button', className: 'btn small ghost', onclick: () => {
+    const rs = recentSet(); const st = numberStats();
+    const keep = st.valid.filter((r) => !rs.has(r.n));
+    const gone = st.valid.length - keep.length;
+    if (!gone) return toast('None of these numbers were messaged in that time');
+    numbers.value = keep.map((r) => r.name ? `${r.n}, ${r.name}` : r.n).join('\n');
+    paintCount(); toast(`Removed ${gone} numbers from the list`);
+  } }, 'Remove them from the list');
+  skipOn.onchange = () => { saveSkip(); paintCount(); };
+  skipDays.oninput = () => { saveSkip(); paintCount(); };
+  const skipBox = el('div', { className: 'bc-skip' },
+    el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, skipOn, 'Skip numbers messaged in the last', skipDays, 'days'),
+    el('div', { className: 'row' }, checkChatsBtn, removeRecentBtn),
+    el('div', { className: 'muted small' }, 'Uses numbers this app sent to, plus "Check WhatsApp chats" for messages sent any other way.'));
 
   // message + formatting toolbar
   const msg = el('textarea', { placeholder: 'Type your message… [NAME] personalizes, {a|b} spins, signature auto-appends', style: { minHeight: '130px' } });
@@ -1044,10 +1396,19 @@ RENDER.broadcast = (b) => {
   const dMin = el('input', { type: 'number', value: '4', min: '1' }), dMax = el('input', { type: 'number', value: '9', min: '1' });
   const when = el('input', { type: 'datetime-local' });
   const barI = el('div', { className: 'bar' }); const log = el('div', { className: 'log' });
-  let running = false;
+  const job = () => bcGet(accId);
+  const running = () => bcRunning(accId);
   const startBtn = el('button', { className: 'btn primary', onclick: () => run(false) }, 'Send now');
   const schedBtn = el('button', { className: 'btn', onclick: () => run(true) }, 'Schedule');
-  const stopBtn = el('button', { className: 'btn danger', disabled: true, onclick: () => { running = false; } }, 'Stop');
+  const stopBtn = el('button', { className: 'btn danger', onclick: () => bcStop(job()) }, 'Stop');
+  const resumeBtn = el('button', { className: 'btn primary', onclick: () => resume(false) }, 'Resume');
+  const retryBtn = el('button', { className: 'btn', onclick: () => resume(true) }, 'Retry failed');
+  const clearBtn = el('button', { className: 'btn ghost', onclick: async () => {
+    const j = job(); if (!j) return;
+    const left = bcSplit(j).pending.length;
+    if (left && !(await confirmModal('Clear this broadcast?', `${left} numbers have not been sent yet. Save them as an audience first if you want to send later.`, 'Clear'))) return;
+    bcDrop(accId); log.innerHTML = ''; paintJob(); paintEta();
+  } }, 'New broadcast');
 
   // ---- Wizard chrome: 1 Recipients → 2 Message → 3 Safety & send ----
   const STEPS = ['Recipients', 'Message', 'Safety & send'];
@@ -1060,24 +1421,34 @@ RENDER.broadcast = (b) => {
 
   // Step 1 — recipients with a live, honest count.
   const countBox = el('div', { className: 'wz-count', 'aria-live': 'polite' });
-  const paintCount = () => {
-    if (mode.value !== 'numbers') {
-      const n = curList ? curList.selected().length : 0;
-      countBox.innerHTML = ''; countBox.append(el('b', {}, String(n)), ' selected');
-      return;
-    }
-    const st = numberStats();
+  function paintCount() {
     countBox.innerHTML = '';
-    countBox.append(el('b', {}, String(st.valid.length)), ' recipients');
-    if (st.dupes) countBox.append(el('span', { className: 'wz-tag warn' }, st.dupes + ' duplicate' + (st.dupes > 1 ? 's' : '') + ' removed'));
-    if (st.invalid) countBox.append(el('span', { className: 'wz-tag bad' }, st.invalid + ' invalid removed'));
-  };
+    const raw = rawRecipients(), final = recipients();
+    const skipped = raw.length - final.length;
+    countBox.append(el('b', {}, String(final.length)), mode.value === 'numbers' ? ' recipients' : ' selected');
+    if (mode.value === 'numbers') {
+      const st = numberStats();
+      if (st.dupes) countBox.append(el('span', { className: 'wz-tag warn' }, st.dupes + ' duplicate' + (st.dupes > 1 ? 's' : '') + ' removed'));
+      if (st.invalid) countBox.append(el('span', { className: 'wz-tag bad' }, st.invalid + ' invalid removed'));
+    }
+    if (skipped > 0) countBox.append(el('span', { className: 'wz-tag warn' }, `${skipped} messaged in the last ${Math.max(1, +skipDays.value || 7)} days skipped`));
+    removeRecentBtn.style.display = mode.value === 'numbers' ? '' : 'none';
+    skipBox.style.display = mode.value === 'groups' ? 'none' : '';
+  }
   numbers.addEventListener('input', paintCount);
   targetBox.addEventListener('change', paintCount);
   targetBox.addEventListener('click', () => setTimeout(paintCount, 0));
   mode.addEventListener('change', () => setTimeout(paintCount, 0));
-  panes[0].append(lbl('Send to', mode), targetBox, countBox,
-    el('div', { className: 'fp-note' }, 'Message only customers who know your business. Duplicates and numbers that are too short or too long are removed automatically.'));
+  const saveAud = async (batches) => {
+    const items = recipients();
+    const n = await audSaveFlow(items, batches);
+    if (n && mode.value === 'audience') { fillAudiences(audSel.value); }
+  };
+  panes[0].append(lbl('Send to', mode), targetBox, countBox, skipBox,
+    el('div', { className: 'row' },
+      el('button', { type: 'button', className: 'btn small ghost', onclick: () => saveAud(false) }, 'Save as audience'),
+      el('button', { type: 'button', className: 'btn small ghost', onclick: () => saveAud(true) }, 'Save in batches…')),
+    el('div', { className: 'fp-note' }, 'Message only customers who know your business. Duplicates and numbers that are too short or too long are removed automatically. Saved audiences appear under "Saved audience" for your next broadcast.'));
 
   // Step 2 — editor + a WhatsApp-bubble preview with [NAME] filled in.
   const bubble = el('div', { className: 'wa-bubble' });
@@ -1107,6 +1478,7 @@ RENDER.broadcast = (b) => {
   const speedOut = el('output', { className: 'wz-speed' });
   const eta = el('div', { className: 'wz-eta' });
   const fromLine = el('div', { className: 'wz-from' });
+  const statusLine = el('div', { className: 'bc-status', 'aria-live': 'polite' });
   const stats = { sent: el('b', {}, '0'), failed: el('b', {}, '0'), left: el('b', {}, '0') };
   const statRow = el('div', { className: 'wz-stats', 'aria-live': 'polite' },
     el('div', { className: 'ok' }, stats.sent, el('span', {}, 'Sent')),
@@ -1114,16 +1486,86 @@ RENDER.broadcast = (b) => {
     el('div', {}, stats.left, el('span', {}, 'Remaining')));
   const fmtDur = (sec) => { sec = Math.round(sec); if (sec < 60) return sec + ' s'; const m = Math.round(sec / 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
   const paintEta = () => {
-    const n = recipients().length;
+    const j = job();
+    const n = j && j.status !== 'done' ? bcSplit(j).pending.length : recipients().length;
     const lo = Math.max(1, +dMin.value || 4), hi = Math.max(lo, +dMax.value || 9);
     speedOut.textContent = lo + '–' + hi + ' s gap';
-    eta.textContent = n ? `${n} message${n > 1 ? 's' : ''} · about ${fmtDur(n * (lo + hi) / 2)}` : 'No recipients yet';
-    if (!running) { stats.left.textContent = String(n); }
-    const lbx = accLabel(activeId);
-    fromLine.innerHTML = ''; fromLine.append('Sending from: ', el('b', {}, lbx || 'current account'));
+    eta.textContent = n ? `${n} message${n > 1 ? 's' : ''} to go · about ${fmtDur(n * (lo + hi) / 2)}` : 'No recipients yet';
+    if (!j) stats.left.textContent = String(n);
+    fromLine.innerHTML = ''; fromLine.append('Sending from: ', el('b', {}, (j && j.accName) || accLabel(accId) || 'current account'));
   };
-  speed.oninput = () => { const v = +speed.value; dMin.value = String(Math.max(1, Math.round(v * 0.65))); dMax.value = String(Math.max(+dMin.value, Math.round(v * 1.5))); paintEta(); };
-  dMin.oninput = dMax.oninput = paintEta;
+  // Changing the delay while sending applies from the next message.
+  const pushDelay = () => {
+    const j = job(); paintEta();
+    if (j && j.status !== 'done') { j.dmin = Math.max(1, +dMin.value || 4); j.dmax = Math.max(j.dmin, +dMax.value || 9); bcSave(j); }
+  };
+  speed.oninput = () => { const v = +speed.value; dMin.value = String(Math.max(1, Math.round(v * 0.65))); dMax.value = String(Math.max(+dMin.value, Math.round(v * 1.5))); pushDelay(); };
+  dMin.oninput = dMax.oninput = pushDelay;
+
+  // Sent / not sent / failed, each copyable and reusable.
+  const splitBox = el('div', { className: 'bc-split' });
+  let splitView = '';
+  function paintSplit() {
+    const j = job(); splitBox.innerHTML = '';
+    if (!j || !j.order.length) return;
+    const sp = bcSplit(j);
+    const views = [['sent', 'Sent', sp.sent], ['unsent', 'Not sent', sp.pending.concat(sp.failed)], ['failed', 'Failed', sp.failed]];
+    const tabs = el('div', { className: 'bc-tabs', role: 'tablist' });
+    views.forEach(([k, name, arr]) => tabs.append(el('button', { type: 'button', role: 'tab', className: 'btn small ' + (splitView === k ? '' : 'ghost'), 'aria-selected': String(splitView === k), onclick: () => { splitView = splitView === k ? '' : k; paintSplit(); } }, `${name} (${arr.length})`)));
+    splitBox.append(tabs);
+    const v = views.find((x) => x[0] === splitView);
+    if (!v) return;
+    const arr = v[2];
+    const lines = arr.map((r) => r.name ? `${jidNumber(r.jid)}, ${r.name}` : jidNumber(r.jid));
+    splitBox.append(el('textarea', { readOnly: true, value: lines.join('\n'), style: { minHeight: '90px', fontFamily: 'JetBrains Mono, monospace' }, 'aria-label': v[1] + ' numbers' }),
+      el('div', { className: 'row' },
+        el('button', { type: 'button', className: 'btn small ghost', disabled: !arr.length, onclick: async () => { try { await navigator.clipboard.writeText(lines.join('\n')); toast(`Copied ${arr.length} numbers`); } catch (_) { toast('Copy failed', 'err'); } } }, 'Copy'),
+        el('button', { type: 'button', className: 'btn small ghost', disabled: !arr.length, onclick: () => audSaveFlow(arr, false) }, 'Save as audience'),
+        el('button', { type: 'button', className: 'btn small ghost', disabled: !arr.length || running(), onclick: () => useAsNumbers(arr) }, 'Use as recipients')));
+  }
+
+  let logCount = -1;
+  function paintJob() {
+    const j = job();
+    const live = !!(j && j.status === 'running');
+    startBtn.disabled = live; schedBtn.disabled = live;
+    stopBtn.classList.toggle('hidden', !live);
+    const sp = j ? bcSplit(j) : null;
+    resumeBtn.classList.toggle('hidden', !(j && !live && sp.pending.length));
+    retryBtn.classList.toggle('hidden', !(j && !live && sp.failed.length));
+    clearBtn.classList.toggle('hidden', !j || live);
+    startBtn.classList.toggle('hidden', !!(j && !live && sp.pending.length));
+    backBtn.disabled = step === 0 || live;
+    statusLine.innerHTML = ''; statusLine.className = 'bc-status';
+    if (!j) { stats.sent.textContent = '0'; stats.failed.textContent = '0'; barI.style.width = '0%'; if (logCount) { log.innerHTML = ''; logCount = 0; } splitBox.innerHTML = ''; return; }
+    stats.sent.textContent = String(sp.sent.length); stats.failed.textContent = String(sp.failed.length); stats.left.textContent = String(sp.pending.length);
+    barI.style.width = Math.round((j.items.length - sp.pending.length) / Math.max(1, j.items.length) * 100) + '%';
+    if (live) {
+      const s = j.nextAt ? Math.max(0, Math.ceil((j.nextAt - Date.now()) / 1000)) : 0;
+      statusLine.classList.add('on');
+      statusLine.append(el('i', { className: 'bc-pulse', 'aria-hidden': 'true' }), s ? `Sending · next message in ${s} s` : 'Sending…', el('span', { className: 'muted' }, ' — keeps going if you close this panel or minimise the app'));
+    } else if (j.status === 'done') {
+      statusLine.classList.add('done'); statusLine.textContent = `Finished — ${sp.sent.length} sent, ${sp.failed.length} failed of ${j.items.length}.`;
+    } else {
+      statusLine.classList.add('paused');
+      statusLine.textContent = (j.note || 'Paused.') + ` ${sp.pending.length} not sent yet.` + (bcNeedsFile(j) ? ` Attach "${j.fileName}" again in step 2 first.` : '');
+    }
+    if (j.order.length !== logCount) {
+      log.innerHTML = '';
+      const seen = new Set();
+      const recent = j.order.slice(-300);
+      const byJid = new Map(j.items.map((r) => [r.jid, r]));
+      for (const jid of recent) {
+        if (seen.has(jid)) continue; seen.add(jid);
+        const st = j.res[jid]; if (!st) continue;
+        const r = byJid.get(jid) || { jid };
+        line(log, `${st === 'ok' ? '✓' : '✗'} ${r.name || jidNumber(jid)}${st === 'ok' ? '' : ' — ' + st.slice(2)}`, st === 'ok' ? 'ok' : 'bad');
+      }
+      logCount = j.order.length; log.scrollTop = log.scrollHeight;
+      paintSplit(); paintEta();
+    }
+  }
+
   panes[2].append(fromLine,
     el('div', { className: 'lbl-text' }, 'Gap between messages ', speedOut),
     speed,
@@ -1131,45 +1573,79 @@ RENDER.broadcast = (b) => {
     el('details', { className: 'wz-adv' }, el('summary', {}, 'Exact delay'), el('div', { className: 'row' }, lbl('Delay min (s)', dMin), lbl('Delay max (s)', dMax))),
     eta,
     lbl('Schedule for (optional)', when),
-    el('div', { className: 'row' }, startBtn, schedBtn, stopBtn),
+    el('div', { className: 'row' }, startBtn, resumeBtn, retryBtn, schedBtn, stopBtn, clearBtn),
+    statusLine,
     statRow,
-    el('div', { className: 'progress' }, barI), log);
+    el('div', { className: 'progress' }, barI), log, splitBox);
 
-  function go(i) {
-    if (running) return;
-    if (i > step && step === 0 && !recipients().length) return toast('Add or select recipients first', 'err');
-    if (i > step && step === 1 && !msg.value.trim() && !att.get()) return toast('Write a message or attach a file', 'err');
+  function go(i, force) {
+    if (!force && running() && i < 2) return;
+    if (!force && i > step && step === 0 && !recipients().length) return toast('Add or select recipients first', 'err');
+    if (!force && i > step && step === 1 && !msg.value.trim() && !att.get()) return toast('Write a message or attach a file', 'err');
     step = Math.max(0, Math.min(STEPS.length - 1, i));
     panes.forEach((p, k) => p.classList.toggle('hidden', k !== step));
     stepper.querySelectorAll('li').forEach((li, k) => { li.classList.toggle('on', k === step); li.classList.toggle('done', k < step); if (k === step) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current'); });
-    backBtn.disabled = step === 0;
+    backBtn.disabled = step === 0 || running();
     nextBtn.classList.toggle('hidden', step === STEPS.length - 1);
     if (step === 1) paintPreview();
-    if (step === 2) paintEta();
+    if (step === 2) { paintEta(); paintJob(); }
   }
   STEPS.forEach((n, k) => stepper.append(el('li', {}, el('button', { type: 'button', onclick: () => { if (k <= step) go(k); else { for (let j = step + 1; j <= k; j++) { const before = step; go(j); if (step === before) break; } } } }, el('i', {}, String(k + 1)), n))));
 
-  b.append(stepper, ...panes, foot);
+  root.append(stepper, ...panes, foot);
+  b.append(root);
   renderTarget();
-  go(0); paintCount();
 
-  // Numbers mode: dedupe and drop anything that cannot be a phone number (8–15 digits).
+  // Reopening the panel shows the job that is running (or paused) on this account.
+  const j0 = job();
+  if (j0) {
+    msg.value = j0.message || '';
+    dMin.value = String(j0.dmin || 4); dMax.value = String(j0.dmax || 9);
+    if (j0.status !== 'done') useAsNumbers(bcSplit(j0).pending);
+    go(2, true);
+  } else { go(0); }
+  paintCount(); paintJob();
+
+  const sub = () => { if (!root.isConnected) { bcSubs.delete(sub); clearInterval(ticker); return; } paintJob(); };
+  bcSubs.add(sub);
+  const ticker = setInterval(() => { const j = job(); if (!root.isConnected || (j && j.status === 'running' && j.nextAt)) sub(); }, 1000);
+
+  // Numbers mode: "number" or "number, name" per line; dedupe and drop anything that
+  // cannot be a phone number (8–15 digits).
   function numberStats() {
     const seen = new Set(); const valid = []; let dupes = 0, invalid = 0;
-    for (const raw of numbers.value.split(/\r?\n/)) {
-      const n = digits(raw); if (!n) continue;
+    for (const rawLine of numbers.value.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue;
+      const parts = rawLine.split(/[,\t;|]/).map((x) => x.trim()).filter(Boolean);
+      let ni = 0, best = -1;
+      parts.forEach((p, k) => { const d = digits(p).length; if (/^[\s+\d\-().]+$/.test(p) && d > best) { best = d; ni = k; } });
+      const n = digits(parts[ni] || ''); if (!n) continue;
       if (n.length < 8 || n.length > 15) { invalid++; continue; }
       if (seen.has(n)) { dupes++; continue; }
-      seen.add(n); valid.push(n);
+      seen.add(n); valid.push({ n, name: parts.filter((_, k) => k !== ni).join(' ').trim() });
     }
     return { valid, dupes, invalid };
   }
-  function recipients() {
-    if (mode.value === 'numbers') return numberStats().valid.map(n => ({ jid: n + '@c.us', name: '' }));
+  function rawRecipients() {
+    if (mode.value === 'numbers') return numberStats().valid.map((r) => ({ jid: r.n + '@c.us', name: r.name }));
     return curList ? curList.selected() : [];
   }
+  function recipients() {
+    const raw = rawRecipients();
+    if (!skipOn.checked || mode.value === 'groups') return raw;
+    const rs = recentSet();
+    return raw.filter((r) => !rs.has(jidNumber(r.jid)));
+  }
+  function resume(retryFailed) {
+    const j = job(); if (!j || j.status === 'running') return;
+    if (bcNeedsFile(j)) { const f = att.get(); if (f) { j.file = f; j.fileName = f.name; } }
+    if (retryFailed) { for (const k of Object.keys(j.res)) if (j.res[k] !== 'ok') delete j.res[k]; j.order = j.order.filter((x) => j.res[x]); }
+    j.dmin = Math.max(1, +dMin.value || 4); j.dmax = Math.max(j.dmin, +dMax.value || 9);
+    logCount = -1;
+    if (bcStart(j)) toast(retryFailed ? 'Retrying failed numbers' : 'Resumed — sending the rest');
+  }
   async function run(schedule) {
-    if (running) return;
+    if (running()) return;
     const recips = recipients();
     if (!recips.length) return toast('Add or select recipients', 'err');
     if (!msg.value.trim() && !att.get()) return toast('Write a message or attach a file', 'err');
@@ -1177,30 +1653,19 @@ RENDER.broadcast = (b) => {
       if (mode.value === 'groups' || mode.value === 'groupmembers') return toast('Scheduling supports Numbers/Contacts only', 'err');
       if (!when.value) return toast('Pick a schedule time', 'err');
       const t = new Date(when.value).getTime(); if (isNaN(t) || t <= Date.now()) return toast('Pick a future time', 'err');
-      const jobs = store.get('ott_schedule', []); const acc = accounts.find(a => a.id === activeId);
-      jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: recips.map(r => jidNumber(r.jid)), message: msg.value.trim(), when: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
+      const jobs = store.get('ott_schedule', []); const acc = accounts.find(a => a.id === accId);
+      jobs.push({ id: 's' + Date.now(), accId, accName: acc ? acc.name : '', numbers: recips.map(r => jidNumber(r.jid)), message: msg.value.trim(), when: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
       store.set('ott_schedule', jobs); try { refreshRailBadges(); } catch (_) {} return toast('Broadcast scheduled');
     }
-    if (!(await isConnected())) return toast('WhatsApp not linked', 'err');
-    running = true; startBtn.disabled = true; schedBtn.disabled = true; stopBtn.disabled = false; backBtn.disabled = true; log.innerHTML = ''; barI.style.width = '0%';
-    const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9); const file = att.get();
-    let ok = 0, fail = 0, done = 0, stopped = false;
-    const paintStats = () => { stats.sent.textContent = String(ok); stats.failed.textContent = String(fail); stats.left.textContent = String(recips.length - done); };
-    paintStats();
-    for (const r of recips) {
-      if (!running) { line(log, 'Stopped.', 'bad'); stopped = true; break; }
-      const text = personalize(msg.value.trim(), r);
-      const res = file ? await sendMediaToJid(r.jid, file.data, text, file.name) : await sendToJid(r.jid, text);
-      done++; res.ok ? ok++ : fail++;
-      line(log, `${res.ok ? '✓' : '✗'} ${r.name || jidNumber(r.jid)}${res.ok ? '' : ' — ' + (res.err || '')}`, res.ok ? 'ok' : 'bad');
-      barI.style.width = Math.round(done / recips.length * 100) + '%';
-      paintStats();
-      if (running && done < recips.length) await sleep((dmin + Math.random() * (dmax - dmin)) * 1000);
-    }
-    running = false; startBtn.disabled = false; schedBtn.disabled = false; stopBtn.disabled = true; backBtn.disabled = false;
-    // UI-only record for the Home dashboard ("last broadcast" card). New key, additive.
-    try { const acc = accounts.find(a => a.id === activeId); store.set('ott_ui_last_bcast', { ts: Date.now(), accId: activeId, accName: acc ? acc.name : '', total: recips.length, ok, fail, stopped }); } catch (_) {}
-    line(log, `Done — ${ok} sent, ${fail} failed of ${recips.length}.`, ok ? 'ok' : 'bad'); toast(`Sent ${ok}/${recips.length}`);
+    const old = job();
+    if (old && bcSplit(old).pending.length && !(await confirmModal('Start a new broadcast?', `The last broadcast still has ${bcSplit(old).pending.length} numbers not sent. Starting a new one forgets them — use Resume to send them instead.`, 'Start new'))) return;
+    if (!(await ensureConn())) return;
+    const acc = accounts.find(a => a.id === accId);
+    const dmin = Math.max(1, +dMin.value || 4);
+    const nj = { id: 'b' + Date.now().toString(36), accId, accName: acc ? acc.name : '', message: msg.value.trim(), file: att.get() || null, dmin, dmax: Math.max(dmin, +dMax.value || 9), items: recips.map((r) => ({ jid: r.jid, name: r.name || '' })), res: {}, order: [], startedAt: Date.now(), audienceId: mode.value === 'audience' ? audSel.value : '', mode: mode.value, status: 'running', note: '', nextAt: 0 };
+    delete bcLive[accId];
+    logCount = -1;
+    bcStart(nj);
   }
 };
 
@@ -1668,14 +2133,18 @@ RENDER.filter = (b) => {
     const list = nums.value.split(/\r?\n/).map(s => digits(s)).filter(Boolean);
     if (!list.length) return toast('Add numbers', 'err');
     if (!(await isConnected())) return toast('WhatsApp not linked', 'err');
-    out.innerHTML = ''; results = [];
-    for (const n of list) {
-      const on = await waExec(`(async()=>{try{return !!(await WPP.contact.queryExists(${JSON.stringify(n + '@c.us')}))}catch(e){return false}})()`).catch(() => false);
-      results.push({ number: n, onWhatsApp: on ? 'yes' : 'no' });
-      line(out, `${on ? '✓' : '✗'} ${n} — ${on ? 'on WhatsApp' : 'not found'}`, on ? 'ok' : 'bad');
-      await sleep(400);
-    }
-    toast(`Checked ${results.length} · ${results.filter(r => r.onWhatsApp === 'yes').length} on WhatsApp`);
+    const t = bgBegin('filter', b, `Checking ${list.length} numbers`); if (!t) return;
+    try {
+      out.innerHTML = ''; results = [];
+      for (const n of list) {
+        if (t.stopped) { line(out, `Stopped after ${results.length} of ${list.length}.`, 'bad'); break; }
+        const on = await t.exec(`(async()=>{try{return !!(await WPP.contact.queryExists(${JSON.stringify(n + '@c.us')}))}catch(e){return false}})()`).catch(() => false);
+        results.push({ number: n, onWhatsApp: on ? 'yes' : 'no' });
+        line(out, `${on ? '✓' : '✗'} ${n} — ${on ? 'on WhatsApp' : 'not found'}`, on ? 'ok' : 'bad');
+        await bgSleep(t, 400);
+      }
+      toast(`Checked ${results.length} · ${results.filter(r => r.onWhatsApp === 'yes').length} on WhatsApp`);
+    } finally { bgEnd(t); }
   }
 };
 
@@ -1721,18 +2190,24 @@ RENDER.extractor = (b) => {
   }
   async function run() {
     if (!(await ensureConn())) return;
+    const t = bgBegin('extractor', b, 'Extracting numbers'); if (!t) return;
+    try { await extract(t); } finally { bgEnd(t); }
+  }
+  async function extract(t) {
+    const waExec = t.exec;
     rows = []; skippedLid = 0; out.innerHTML = ''; line(out, 'Extracting…');
     const s = source.value, f = filter.value; let raw = [];
     if (s === 'contacts') {
-      raw = await waExec(`(async()=>{try{${RES};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){var x=c[i];if(!x.isMyContact)continue;var ph=await _ph(x.id);o.push({number:ph,name:x.name||x.pushname||'',saved:true});}return o;}catch(e){return[]}})()`).catch(() => []);
+      raw = await waExec(`(async()=>{try{${RES};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){var x=c[i];if(!(x.isMyContact||x.isAddressBookContact))continue;if(x.id&&(x.id.server==='g.us'||x.id.server==='broadcast'||x.id.server==='newsletter'))continue;var ph='';try{if(x.phoneNumber&&x.phoneNumber.user)ph=String(x.phoneNumber.user);}catch(e){}if(!ph)ph=await _ph(x.id);o.push({number:ph,name:x.name||x.pushname||'',saved:true});}return o;}catch(e){return[]}})()`).catch(() => []);
     } else if (s === 'chatlist') {
       raw = await waExec(`(async()=>{try{${RES};const l=await WPP.chat.list();var o=[];for(var i=0;i<l.length;i++){var c=l[i];if(c.isGroup||(c.id&&c.id.server==='g.us'))continue;var ph=await _ph(c.id);o.push({number:ph,name:(c.contact&&c.contact.name)||'',saved:!!(c.contact&&c.contact.isMyContact)});}return o;}catch(e){return[]}})()`).catch(() => []);
     } else if (s === 'groups') {
-      const saved = await savedSet(); let gids = [];
+      const saved = await savedSet(t.acc); let gids = [];
       if (scope.value === 'specific') { if (!gsel.value) return finish('Load & pick a group'); gids = [gsel.value]; }
       else gids = await waExec("(async()=>{try{const g=await window.__ottListGroups();return g.map(x=>x.id&&x.id._serialized).filter(Boolean)}catch(e){return[]}})()").catch(() => []);
       const seen = new Set();
       for (const gid of gids) {
+        if (t.stopped) break;
         const ms = await waExec(`(async()=>{try{${RES};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);o.push({number:ph});}return o;}catch(e){return[]}})()`).catch(() => []);
         for (const m of ms) { if (!m.number) { skippedLid++; continue; } if (seen.has(m.number)) continue; seen.add(m.number); raw.push({ number: m.number, name: '', saved: saved.has(m.number) }); }
       }
@@ -3963,30 +4438,39 @@ RENDER.grouputils = (b) => {
           if (!sel.length) return toast('Select at least one group', 'err');
           if (!msg.value.trim() && !file) return toast('Write a message or attach a file', 'err');
           if (!(await confirmModal(`Send this post to ${sel.length} group(s)?`, null, 'Send'))) return;
+          const t = bgBegin('grouputils', b, `Posting to ${sel.length} groups`); if (!t) return;
           const wait = Math.max(1, +gap.value || 6) * 1000;
+          const text = withSignature(msg.value.trim());
           bar.style.display = 'block'; barI.style.width = '0%';
           let done = 0, ok = 0;
-          for (const g of sel) {
-            const r = file
-              ? await sendMediaToJid(g.jid, file.data, msg.value.trim(), file.name)
-              : await sendToJid(g.jid, msg.value.trim());
-            done++; if (r.ok) ok++;
-            line(out, (r.ok ? '✓ ' : '✗ ') + (g.name || g.jid) + (r.ok ? '' : ' — ' + (r.err || 'failed')), r.ok ? 'ok' : 'bad');
-            barI.style.width = Math.round((done / sel.length) * 100) + '%';
-            if (done < sel.length) await sleep(wait);
-          }
+          try {
+            for (const g of sel) {
+              if (t.stopped) { line(out, `Stopped after ${done} of ${sel.length}.`, 'bad'); break; }
+              const r = file
+                ? await sendMediaToJidOn(t.acc, g.jid, file.data, text, file.name)
+                : await sendToJidOn(t.acc, g.jid, text);
+              done++; if (r.ok) ok++;
+              line(out, (r.ok ? '✓ ' : '✗ ') + (g.name || g.jid) + (r.ok ? '' : ' — ' + (r.err || 'failed')), r.ok ? 'ok' : 'bad');
+              barI.style.width = Math.round((done / sel.length) * 100) + '%';
+              if (done < sel.length) await bgSleep(t, wait);
+            }
+          } finally { bgEnd(t); }
           toast(`Posted to ${ok}/${sel.length} group(s)`, ok ? 'ok' : 'err');
         } }, 'Post to selected groups'),
         el('button', { className: 'btn ghost', style: { color: 'var(--danger)' }, onclick: async () => {
           const sel = picker ? picker.selected() : [];
           if (!sel.length) return toast('Select at least one group', 'err');
           if (!(await confirmModal(`Leave ${sel.length} group(s)?`, null, 'Leave'))) return;
-          for (const g of sel) {
-            const r = await waExec(`(async()=>{try{await WPP.group.leave(${JSON.stringify(g.jid)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
-            line(out, (r.ok ? '✓ left ' : '✗ ') + (g.name || g.jid), r.ok ? 'ok' : 'bad');
-            await sleep(700);
-          }
-          load();
+          const t = bgBegin('grouputils', b, `Leaving ${sel.length} groups`); if (!t) return;
+          try {
+            for (const g of sel) {
+              if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
+              const r = await t.exec(`(async()=>{try{await WPP.group.leave(${JSON.stringify(g.jid)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+              line(out, (r.ok ? '✓ left ' : '✗ ') + (g.name || g.jid), r.ok ? 'ok' : 'bad');
+              await bgSleep(t, 700);
+            }
+          } finally { bgEnd(t); }
+          if (activeId === t.acc) load();
         } }, 'Leave selected')),
       bar, out);
   }
@@ -3995,19 +4479,22 @@ RENDER.grouputils = (b) => {
   function joiner() {
     const links = el('textarea', { placeholder: 'One WhatsApp group invite link per line\nhttps://chat.whatsapp.com/XXXX', style: { minHeight: '130px' } });
     const delay = el('input', { type: 'number', value: '8', min: '3', style: { maxWidth: '90px' } });
-    const out = el('div', { className: 'log' }); let running = false;
+    const out = el('div', { className: 'log' });
     box.append(el('div', { className: 'fp-note' }, 'Joins each group invite link with a delay. Keep the delay high to stay safe.'),
       lbl('Invite links', links), el('div', { className: 'row' }, importBtn(links), lbl('Delay (s)', delay)),
-      el('div', { className: 'row' }, el('button', { className: 'btn primary', onclick: run }, 'Join groups'), el('button', { className: 'btn ghost', onclick: () => running = false }, 'Stop')), out);
+      el('div', { className: 'row' }, el('button', { className: 'btn primary', onclick: run }, 'Join groups'), el('button', { className: 'btn ghost', onclick: () => bgTasks.grouputils && bgTasks.grouputils.stop() }, 'Stop')), out);
     async function run() {
-      if (running) return; const list = links.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const list = links.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (!list.length) return toast('Paste invite links', 'err');
       if (!(await isConnected())) return toast('WhatsApp not linked', 'err');
-      running = true; out.innerHTML = ''; const d = Math.max(3, +delay.value || 8); let ok = 0;
-      for (const lk of list) { if (!running) { line(out, 'Stopped.', 'bad'); break; }
-        const r = await waExec(`(async()=>{try{await WPP.group.join(${JSON.stringify(lk)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
-        if (r.ok) ok++; line(out, `${r.ok ? '✓ joined' : '✗ ' + (r.err || 'failed')}  ${lk.slice(0, 42)}`, r.ok ? 'ok' : 'bad'); await sleep(d * 1000); }
-      running = false; toast(`Joined ${ok}/${list.length}`);
+      const t = bgBegin('grouputils', b, `Joining ${list.length} groups`); if (!t) return;
+      out.innerHTML = ''; const d = Math.max(3, +delay.value || 8); let ok = 0, n = 0;
+      try {
+        for (const lk of list) { if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
+          const r = await t.exec(`(async()=>{try{await WPP.group.join(${JSON.stringify(lk)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+          n++; if (r.ok) ok++; line(out, `${r.ok ? '✓ joined' : '✗ ' + (r.err || 'failed')}  ${lk.slice(0, 42)}`, r.ok ? 'ok' : 'bad'); if (n < list.length) await bgSleep(t, d * 1000); }
+      } finally { bgEnd(t); }
+      toast(`Joined ${ok}/${list.length}`);
     }
   }
 
@@ -4019,17 +4506,23 @@ RENDER.grouputils = (b) => {
     async function destroy() {
       const gid = sel.value; if (!gid) return toast('Load & pick a group', 'err');
       if (!(await confirmModal('Destroy this group?', 'Removes ALL members and leaves the group. This cannot be undone.', 'Destroy'))) return;
+      const t = bgBegin('grouputils', b, 'Destroying group'); if (!t) return;
+      try { await destroyRun(t, gid); } finally { bgEnd(t); }
+    }
+    async function destroyRun(t, gid) {
+      const waExec = t.exec;
       const me = await waExec("(async()=>{try{return WPP.conn.getMyUserId().user}catch(e){return ''}})()").catch(() => '');
       const ids = await waExec(`(async()=>{try{${PH_RESOLVER};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);o.push(ph?ph+'@c.us':((p[i].id&&p[i].id._serialized)||''));}return o.filter(Boolean)}catch(e){return[]}})()`).catch(() => []);
       const targets = ids.filter(x => x && (!me || x.indexOf(me) === -1));
       out.innerHTML = ''; line(out, `Removing ${targets.length} members…`);
       for (let i = 0; i < targets.length; i += 5) {
+        if (t.stopped) { line(out, `Stopped — ${i} of ${targets.length} removed. You are still in the group.`, 'bad'); return; }
         const batch = targets.slice(i, i + 5);
         await waExec(`(async()=>{try{await WPP.group.removeParticipants(${JSON.stringify(gid)},${JSON.stringify(batch)})}catch(e){}})()`).catch(() => {});
         line(out, `removed ${Math.min(i + 5, targets.length)}/${targets.length}`); await sleep(900);
       }
       await waExec(`(async()=>{try{await WPP.group.leave(${JSON.stringify(gid)})}catch(e){}})()`).catch(() => {});
-      line(out, 'Group destroyed — members removed, you left.', 'ok'); toast('Group destroyed'); loadGroupsInto(sel);
+      line(out, 'Group destroyed — members removed, you left.', 'ok'); toast('Group destroyed'); if (activeId === t.acc) loadGroupsInto(sel);
     }
   }
 };
@@ -4829,7 +5322,7 @@ function exportDealsCsv(ds) {
 }
 
 
-function promptModal(title, sub, def = '') {
+function promptModal(title, sub, def = '', okLabel = 'Add') {
   return new Promise((resolve) => {
     const inp = el('input', { value: def, placeholder: sub || '' });
     let settled = false;
@@ -4840,7 +5333,7 @@ function promptModal(title, sub, def = '') {
       inp,
       el('div', { className: 'row' },
         el('button', { className: 'btn ghost', onclick: () => done(null) }, 'Cancel'),
-        el('button', { className: 'btn primary', onclick: () => done(inp.value.trim() || null) }, 'Add')));
+        el('button', { className: 'btn primary', onclick: () => done(inp.value.trim() || null) }, okLabel)));
     const scrim = el('div', { className: 'modal-scrim', onclick: (e) => { if (e.target === scrim) done(null); } }, box);
     document.body.append(scrim);
     inp.focus(); inp.select();
@@ -4873,8 +5366,8 @@ function checkList(items, preselect) {
   return { node: el('div', {}, head, list), selected: () => rows.filter(x => x.c.checked).map(x => x.it) };
 }
 // Set of user-ids that are in the phone's contacts ("saved").
-async function savedSet() {
-  const arr = await waExec("(async()=>{try{${PH_RESOLVER};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){if(!c[i].isMyContact)continue;var ph=await _ph(c[i].id);if(ph)o.push(ph);}return o}catch(e){return[]}})()").catch(() => []);
+async function savedSet(accId) {
+  const arr = await (accId ? (e) => waExecOn(accId, e) : waExec)(`(async()=>{try{${PH_RESOLVER};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){var x=c[i];if(!(x.isMyContact||x.isAddressBookContact))continue;var ph='';try{if(x.phoneNumber&&x.phoneNumber.user)ph=String(x.phoneNumber.user);}catch(e){}if(!ph)ph=await _ph(x.id);if(ph)o.push(ph);}return o}catch(e){return[]}})()`).catch(() => []);
   return new Set(arr);
 }
 // Injected resolver: WID -> real phone number, '' for privacy LIDs that can't be resolved.
@@ -5344,6 +5837,8 @@ const BACKUP_MAP = [
   ['ott_deals', 'wa_deals', 'Deals & renewals'],
   ['ott_deal_cfg', 'wa_deal_cfg', 'Deal follow-up settings'],
   ['ott_status', null, 'WhatsApp status'],
+  ['ott_audiences', null, 'Saved broadcast audiences'],
+  ['ott_sent_log', null, 'Broadcast send history (7-day skip)'],
 ];
 const bkCount = (v) => (Array.isArray(v) ? v.length : (v && typeof v === 'object' ? Object.keys(v).length : (v ? 1 : 0)));
 
@@ -5738,26 +6233,29 @@ RENDER.groupextract = (b) => {
     toast(groups.length + ' groups loaded');
   };
 
-  async function myNumber() {
+  async function myNumber(waExec) {
     return waExec("(async()=>{try{var u=WPP.conn.getMyUserId();return (u&&u.user)||''}catch(e){return ''}})()").catch(() => '');
   }
-  async function savedNumbers() {
-    const arr = await waExec(`(async()=>{try{${PH_RESOLVER};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){if(!c[i].isMyContact)continue;var ph=await _ph(c[i].id);if(ph)o.push(ph);}return o}catch(e){return[]}})()`).catch(() => []);
-    return new Set(arr || []);
-  }
+  async function savedNumbers(accId) { return savedSet(accId); }
 
   async function run() {
     const sel = picker ? picker.selected() : [];
     if (!sel.length) return toast('Select at least one group', 'err');
     if (!(await isConnected())) return toast('WhatsApp not linked', 'err');
+    const t = bgBegin('groupextract', b, `Extracting ${sel.length} groups`); if (!t) return;
+    try { await extractRun(t, sel); } finally { bgEnd(t); }
+  }
+  async function extractRun(t, sel) {
+    const waExec = t.exec;
     out.innerHTML = '';
     line(out, 'Extracting members…');
     rows = [];
     let skipped = 0;
     const seen = new Set();
-    const me = skipMe.checked ? await myNumber() : '';
-    const saved = await savedNumbers();
+    const me = skipMe.checked ? await myNumber(waExec) : '';
+    const saved = await savedNumbers(t.acc);
     for (const g of sel) {
+      if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
       const ms = await waExec(`(async()=>{try{${PH_RESOLVER};
         const p=await WPP.group.getParticipants(${JSON.stringify(g.jid)});
         var o=[];
