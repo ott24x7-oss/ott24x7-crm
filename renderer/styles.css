@@ -1220,3 +1220,24 @@ body.resizing webview { pointer-events: none !important; }
 .fp-body, .cmdk-list, .rail-list, .lead-board { overscroll-behavior: contain; }
 .hm-kpi b, .hm-kpi strong, .lb-col header, .lbar, .tab-num, #trialDays, .wz-stats { font-variant-numeric: tabular-nums; }
 .lic-pill:focus-visible, .ver:focus-visible, .fp-resize:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+
+/* ---- Broadcast: background job status, sent/unsent split, recent-skip ---- */
+.bc-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); color: var(--text-2); }
+.bc-status:empty { display: none; }
+.bc-status.on { border-color: color-mix(in oklab, var(--wa) 45%, transparent); background: color-mix(in oklab, var(--wa) 8%, transparent); color: var(--text); font-variant-numeric: tabular-nums; }
+.bc-status.paused { border-color: color-mix(in oklab, var(--warn) 45%, transparent); background: color-mix(in oklab, var(--warn) 8%, transparent); }
+.bc-status.done { border-color: color-mix(in oklab, var(--wa) 30%, transparent); }
+.bc-status .muted { font-size: 12px; }
+.bc-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--wa); flex: none; animation: bcPulse 1.4s ease-in-out infinite; }
+@keyframes bcPulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .bc-pulse { animation: none; } }
+.bc-split { display: flex; flex-direction: column; gap: 8px; }
+.bc-split:empty { display: none; }
+.bc-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.bc-skip { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; font-size: 12.5px; }
+.bc-skip input[type=number] { padding: 4px 6px; }
+.imp-prev { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; min-height: 40px; max-height: 130px; overflow: auto; }
+/* "Still running" card shown at the top of a panel whose job runs in the background. */
+.bg-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; margin-bottom: 12px; border-radius: 10px; border: 1px solid color-mix(in oklab, var(--wa) 45%, transparent); background: color-mix(in oklab, var(--wa) 7%, transparent); }
+.bg-card-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.bg-card-head .grow { flex: 1; }
