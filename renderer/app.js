@@ -1666,7 +1666,7 @@ RENDER.broadcast = (b) => {
       if (!when.value) return toast('Pick a schedule time', 'err');
       const t = new Date(when.value).getTime(); if (isNaN(t) || t <= Date.now()) return toast('Pick a future time', 'err');
       const jobs = store.get('ott_schedule', []); const acc = accounts.find(a => a.id === accId);
-      jobs.push({ id: 's' + Date.now(), accId, accName: acc ? acc.name : '', numbers: recips.map(r => jidNumber(r.jid)), message: msg.value.trim(), when: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
+      jobs.push({ id: 's' + Date.now(), accId, accName: acc ? acc.name : '', numbers: recips.map(r => jidNumber(r.jid)), message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: +dMin.value || 4, delayMax: +dMax.value || 9, status: 'pending', ok: null });
       store.set('ott_schedule', jobs); try { refreshRailBadges(); } catch (_) {} return toast('Broadcast scheduled');
     }
     const old = job();
@@ -4186,6 +4186,8 @@ async function runSchedule(job) {
   _schedRunning.add(job.id);
   try {
     if (!(await isConnectedOn(job.accId))) { schedPatch(job.id, { status: 'failed', note: 'account not linked' }); toast(`Scheduled broadcast failed: ${job.accName} not linked`, 'err'); schedRedraw(); return; }
+    // Remember the original clock time once, so hourly shifts of `when` do not move the next-day start.
+    { const j0 = store.get('ott_schedule', []).find(x => x.id === job.id); if (j0 && !j0.firstWhen) schedPatch(j0.id, { firstWhen: j0.when }); }
     schedRedraw();
     for (;;) {
       const j = store.get('ott_schedule', []).find(x => x.id === job.id);
