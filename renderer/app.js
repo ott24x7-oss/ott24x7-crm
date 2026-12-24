@@ -17,7 +17,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_quick', 'ott_offers', 'ott_leads', 'ott_lead_seqs',
   'ott_invoice_cfg', 'ott_invoices', 'ott_invoice_items',
   'ott_reminders', 'ott_schedule', 'ott_memberadd', 'ott_sig', 'ott_notes', 'ott_books', 'ott_deals', 'ott_deal_cfg',
-  'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs'];
+  'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs', 'ott_optout'];
 const store = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set: (k, v) => {
@@ -95,6 +95,7 @@ const FEATURES = [
   { id: 'direct', name: 'Send Direct Message', icon: IC.send, impl: true },
   { id: 'translate', name: 'Message Translation', icon: IC.languages, impl: true },
   { id: 'signature', name: 'Message Signature', icon: IC.pen, impl: true },
+  { id: 'optout', name: 'STOP Opt-out', icon: IC.shield, impl: true },
   { id: 'deals', name: 'Deals & Renewals', icon: IC.deal, impl: true },
   { id: 'books', name: 'Sales & Expenses', icon: IC.rocket, impl: true },
   { id: 'notes', name: 'Chat Notes', icon: IC.pen, impl: true },
@@ -787,6 +788,7 @@ async function pollTick() {
       if (info.leads && info.leads.length) info.leads.forEach(saveLead);
       if (info.incoming && info.incoming.length) {
         markRepliedLeads(info.incoming);
+        optoutHandle(acc, info.incoming);
       }
       if (info.cmds && info.cmds.length) info.cmds.forEach(processInvoiceCommand);
       if (info.acts && info.acts.length) info.acts.forEach((a) => handleChatAction(a).catch(() => {}));
@@ -1115,6 +1117,7 @@ async function bcLoop(job) {
       if (!next) { job.status = 'done'; job.finishedAt = Date.now(); break; }
       if (!(await isConnectedOn(job.accId))) { job.status = 'paused'; job.note = 'WhatsApp is not linked on ' + (job.accName || 'this account') + '. Reconnect it, then press Resume.'; break; }
       if (job.status !== 'running') break;
+      if (optoutHas(jidNumber(next.jid))) { job.res[next.jid] = 'x:opted out (STOP)'; job.order.push(next.jid); bcSave(job); bcNotify(); continue; }
       const text = personalize(job.message, next);
       const res = job.file ? await sendMediaToJidOn(job.accId, next.jid, job.file.data, withSignature(text), job.file.name) : await sendToJidOn(job.accId, next.jid, withSignature(text));
       job.res[next.jid] = res && res.ok ? 'ok' : 'x:' + ((res && res.err) || 'failed');
@@ -3630,6 +3633,51 @@ function saveLead(it) {
   store.set('ott_leads', leads); toast('Lead saved: ' + (it.name || num));
   if (openFeatureId === 'leads') refreshPanel('leads');
 }
+// ---- STOP opt-out ----
+// A customer who replies STOP (or a word from the list) is never messaged again by Schedule,
+// Broadcast or Lead follow-ups. START puts them back. Numbers match on the last 10 digits so
+// 98xxxxxxxx and 9198xxxxxxxx are the same person.
+const OPTOUT_KEY = 'ott_optout';
+const OPTOUT_DEF = { on: true, reply: true, words: 'stop, unsubscribe, opt out, optout, band, band karo, band kro, बंद, बंद करो',
+  replyText: 'Done — you will not get these messages again. Reply START if you want them back.',
+  startText: 'Welcome back — you will get our messages again.', list: [] };
+const optoutCfg = () => Object.assign({}, OPTOUT_DEF, store.get(OPTOUT_KEY, {}));
+const optoutTail = (n) => digits(String(n || '')).slice(-10);
+const optoutNorm = (t) => String(t || '').toLowerCase().replace(/[\s.!?,;:'"*_~-]+/g, ' ').trim();
+function optoutHas(n) { const t = optoutTail(n); if (t.length < 7) return false; return optoutCfg().list.some(x => optoutTail(x.number) === t); }
+function optoutAdd(number, word, accId, name) {
+  const c = optoutCfg(); const t = optoutTail(number); if (t.length < 7 || c.list.some(x => optoutTail(x.number) === t)) return false;
+  c.list.push({ number: digits(String(number)), name: name || '', word: word || 'manual', acc: accId || '', ts: Date.now() });
+  store.set(OPTOUT_KEY, c); return true;
+}
+function optoutRemove(number) {
+  const c = optoutCfg(); const t = optoutTail(number); const n = c.list.length;
+  c.list = c.list.filter(x => optoutTail(x.number) !== t); store.set(OPTOUT_KEY, c); return c.list.length < n;
+}
+function optoutHandle(accId, items) {
+  const c = optoutCfg(); if (!c.on) return;
+  const words = new Set(String(c.words || '').split(',').map(optoutNorm).filter(Boolean));
+  let ch = false;
+  for (const m of items) {
+    if (!m || m.isGroup || typeof m !== 'object') continue;
+    const num = digits(String(m.number || '')); if (!/^\d{7,15}$/.test(num)) continue;
+    const said = optoutNorm(m.body); if (!said) continue;
+    if (words.has(said)) {
+      if (optoutAdd(num, said, accId, m.name)) {
+        ch = true; toast(`${m.name || '+' + num} replied "${said}" — added to the opt-out list`);
+        if (c.reply && c.replyText) sendTextOn(accId, num, c.replyText).catch(() => {});
+      }
+    } else if (said === 'start' || said === 'subscribe') {
+      const cur = optoutCfg().list.find(x => optoutTail(x.number) === optoutTail(num));
+      // A catch-up scan can replay an old START; only a message newer than the STOP counts.
+      if (cur && (!m.ts || m.ts > cur.ts) && optoutRemove(num)) {
+        ch = true; toast(`${m.name || '+' + num} replied START — removed from the opt-out list`);
+        if (c.reply && c.startText) sendTextOn(accId, num, c.startText).catch(() => {});
+      }
+    }
+  }
+  if (ch && openFeatureId === 'optout') refreshPanel('optout');
+}
 function markRepliedLeads(nums) {
   // The queue used to carry bare user ids and now carries message objects; accept both so
   // an older injected script still stops follow-ups correctly.
@@ -3652,6 +3700,7 @@ function leadFollowupTick() {
   for (const L of leads) {
     if (!L.seqActive || !L.seqId) continue;
     const seq = seqs.find(s => s.id === L.seqId); if (!seq || !seq.steps.length) { L.seqActive = false; ch = true; continue; }
+    if (optoutHas(L.number)) { L.seqActive = false; L.logs = [{ ts: now, text: 'Follow-up stopped — customer opted out (STOP)', ok: false }, ...(L.logs || [])].slice(0, 30); ch = true; continue; }
     if (L.seqNextTs && L.seqNextTs <= now) {
       const step = seq.steps[L.seqStep]; if (step) sendFollowup(L, step);
       L.seqStep++;
@@ -3663,6 +3712,11 @@ function leadFollowupTick() {
   if (ch) { store.set('ott_leads', leads); if (openFeatureId === 'leads') refreshPanel('leads'); }
 }
 async function sendFollowup(L, step) {
+  if (optoutHas(L.number)) {
+    const leads = store.get('ott_leads', []); const LL = leads.find(x => x.id === L.id);
+    if (LL) { LL.seqActive = false; LL.logs = [{ ts: Date.now(), text: 'Follow-up stopped — customer opted out (STOP)', ok: false }, ...(LL.logs || [])].slice(0, 30); store.set('ott_leads', leads); }
+    L.seqActive = false; return;
+  }
   const accId = L.accId && document.querySelector(`webview[data-acc="${L.accId}"]`) ? L.accId : activeId;
   const jid = digits(L.number) + '@c.us';
   const r = step.data ? await sendMediaToJidOn(accId, jid, step.data, step.text, step.filename) : await sendToJidOn(accId, jid, step.text);
@@ -4227,7 +4281,11 @@ async function runSchedule(job) {
         schedPatch(j.id, { status: 'pending', when: n.toISOString(), hourKey: hour, hourCount, dayKey: today, dayCount, note: `hourly limit ${j.hourlyLimit} reached` });
         break;
       }
-      const r = await sendTextOn(j.accId, j.numbers[idx], j.message);
+      if (optoutHas(j.numbers[idx])) {
+        // Opted out: skip without a send, without a delay and without using up the limits.
+        schedPatch(j.id, { idx: idx + 1, skipped: (j.skipped || 0) + 1 }); schedRedraw(); continue;
+      }
+      const r = await sendTextOn(j.accId, j.numbers[idx], j.optNote ? j.message + '\n\n' + j.optNote : j.message);
       const cur = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!cur) break;
       // Count the send even if the user paused meanwhile; the pause applies before the next number.
@@ -4361,6 +4419,11 @@ RENDER.schedule = (b) => {
   const limit = el('input', { type: 'number', value: '35', min: '0', placeholder: '0 = no limit' });
   const hourly = el('input', { type: 'number', value: '2', min: '0', placeholder: '0 = no limit' });
   const night = el('input', { type: 'checkbox', checked: true, style: { width: 'auto' } });
+  // Opt-out line added under the message, so people know how to stop it (STOP is handled by the STOP Opt-out tool).
+  const OPT_DEF = 'Reply STOP to stop these messages.';
+  const optOn = el('input', { type: 'checkbox', checked: true, style: { width: 'auto' } });
+  const optTxt = el('input', { value: OPT_DEF, maxLength: 120 });
+  optOn.onchange = () => { optTxt.disabled = !optOn.checked; };
   // Arrived from the in-chat widget: prefill the customer so only the message is left to write.
   if (pendingChatAction && pendingChatAction.op === 'later') {
     numbers.value = pendingChatAction.number;
@@ -4373,7 +4436,7 @@ RENDER.schedule = (b) => {
   const cancelEdit = el('button', { className: 'btn ghost', style: { display: 'none' }, onclick: () => resetForm() }, 'Cancel edit');
   const saveBtn = el('button', { className: 'btn primary', onclick: () => save() }, 'Schedule broadcast');
   const resetForm = () => {
-    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2'; night.checked = true;
+    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2'; night.checked = true; optOn.checked = true; optTxt.value = OPT_DEF; optTxt.disabled = false;
     saveBtn.textContent = 'Schedule broadcast'; cancelEdit.style.display = 'none'; title.style.display = 'none';
   };
   const startEdit = (j) => {
@@ -4383,6 +4446,7 @@ RENDER.schedule = (b) => {
     numbers.value = j.numbers.slice(j.idx || 0).join('\n');   // only the numbers not sent yet
     msg.value = j.message; when.value = localInput(j.when);
     dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night;
+    optOn.checked = !!j.optNote; optTxt.value = j.optNote || OPT_DEF; optTxt.disabled = !optOn.checked;
     title.textContent = (j.idx ? `Editing — ${j.idx} already sent, ${j.numbers.length - j.idx} left` : 'Editing scheduled broadcast');
     title.style.display = ''; saveBtn.textContent = 'Save changes'; cancelEdit.style.display = '';
     b.scrollTop = 0; msg.focus();
@@ -4393,19 +4457,20 @@ RENDER.schedule = (b) => {
     if (!when.value) return toast('Pick a date & time', 'err'); const t = new Date(when.value).getTime();
     if (isNaN(t)) return toast('Pick a valid time', 'err');
     const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9), lim = Math.max(0, Math.floor(+limit.value || 0)), hlim = Math.max(0, Math.floor(+hourly.value || 0));
+    const optNote = optOn.checked ? optTxt.value.trim() : '';
     const jobs = store.get('ott_schedule', []);
     if (editId) {
       const j = jobs.find(x => x.id === editId);
       if (!j) { resetForm(); draw(); return toast('That schedule no longer exists', 'err'); }
       if (j.status === 'sending') return toast('It started sending — pause it first', 'err');
       // Already-sent numbers are folded into prevSent so the list holds only what is left.
-      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, note: '' });
+      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, optNote, note: '' });
       if (j.status !== 'paused') j.status = 'pending';
       store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw();
       return toast(t <= Date.now() && j.status === 'pending' ? 'Saved — sending starts in a few seconds' : 'Changes saved');
     }
     if (t <= Date.now()) return toast('Pick a future time', 'err');
-    jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, idx: 0, status: 'pending', ok: null });
+    jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, optNote, idx: 0, status: 'pending', ok: null });
     store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw(); toast('Broadcast scheduled');
   };
   const list = el('div', { className: 'rules' });
@@ -4421,6 +4486,8 @@ RENDER.schedule = (b) => {
       if (done) bits.push(`${done}/${total} done${j.ok != null ? ` · ${j.ok} sent` : ''}`); else if (j.ok != null) bits.push(`${j.ok} sent`);
       if (j.hourlyLimit > 0) bits.push(`max ${j.hourlyLimit}/hour`);
       if (j.night) bits.push('no sends 10 PM–8 AM');
+      if (j.optNote) bits.push('STOP line on');
+      if (j.skipped) bits.push(`${j.skipped} opted out, skipped`);
       if (j.dailyLimit > 0) bits.push(`max ${j.dailyLimit}/day · today ${today}`);
       if (j.note) bits.push(j.note);
       const btn = (label, fn, cls) => el('button', { className: 'btn small ' + (cls || 'ghost'), onclick: fn }, label);
@@ -4449,8 +4516,60 @@ RENDER.schedule = (b) => {
     el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit)),
     el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. 0 = no limit.'),
     el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '10px' } }, night, 'Pause at night (10 PM – 8 AM) — the rest continues in the morning'),
+    el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '10px' } }, optOn, 'Add an opt-out line at the end of the message'),
+    optTxt,
+    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Whoever replies STOP goes on the opt-out list and is skipped automatically. See Tools → STOP Opt-out.'),
     el('div', { className: 'row' }, saveBtn, cancelEdit),
     el('div', { style: { borderTop: '1px solid var(--line)', margin: '4px 0' } }), list);
+  draw();
+};
+
+// ================= STOP opt-out =================
+RENDER.optout = (b) => {
+  const c = optoutCfg();
+  const on = chk(c.on), reply = chk(c.reply);
+  const words = el('input', { value: c.words });
+  const replyText = el('textarea', { style: { minHeight: '60px' } }); replyText.value = c.replyText;
+  const startText = el('textarea', { style: { minHeight: '48px' } }); startText.value = c.startText;
+  const addNum = el('input', { placeholder: 'Add a number by hand, e.g. 9198xxxxxxxx' });
+  const search = el('input', { placeholder: 'Search number or name' });
+  const list = el('div', { className: 'rules' });
+  const save = () => {
+    const cur = optoutCfg();
+    store.set(OPTOUT_KEY, Object.assign(cur, { on: on.checked, reply: reply.checked, words: words.value.trim() || OPTOUT_DEF.words, replyText: replyText.value.trim(), startText: startText.value.trim() }));
+    toast('Opt-out settings saved');
+  };
+  const draw = () => {
+    list.innerHTML = '';
+    const q = search.value.trim().toLowerCase();
+    const rows = optoutCfg().list.slice().reverse().filter(x => !q || x.number.includes(digits(q) || '\u0000') || (x.name || '').toLowerCase().includes(q));
+    const total = optoutCfg().list.length;
+    list.append(el('div', { className: 'muted', style: { fontSize: '12px' } }, `${total} number${total === 1 ? '' : 's'} opted out`));
+    if (!total) { list.append(el('div', { className: 'muted empty-state' }, 'Nobody has opted out yet.')); return; }
+    rows.slice(0, 300).forEach(x => list.append(el('div', { className: 'qr-item' },
+      el('div', { className: 'txt' }, el('b', {}, '+' + x.number + (x.name ? ' · ' + x.name : '')),
+        el('div', { className: 'muted', style: { fontSize: '12px' } }, (x.word === 'manual' ? 'added by hand' : 'replied "' + x.word + '"') + ' · ' + new Date(x.ts).toLocaleString())),
+      el('button', { className: 'btn small ghost', onclick: async () => {
+        if (!(await confirmModal('Remove from opt-out list?', '+' + x.number + ' will get Schedule, Broadcast and follow-up messages again.', 'Remove'))) return;
+        optoutRemove(x.number); draw();
+      } }, 'Remove'))));
+    if (rows.length > 300) list.append(el('div', { className: 'muted', style: { fontSize: '12px' } }, `Showing 300 of ${rows.length} — search to find others.`));
+  };
+  search.oninput = draw;
+  b.append(
+    el('div', { className: 'fp-note' }, 'When a customer replies STOP (or any word below), their number is added here and skipped automatically by Schedule, Broadcast and Lead follow-ups. If they reply START, they are removed. Only the exact word counts — "stop" inside a longer message does not.'),
+    chkRow(on, 'Watch replies for STOP words'),
+    lbl('STOP words (comma separated)', words),
+    chkRow(reply, 'Send a confirmation reply'),
+    lbl('Reply after STOP', replyText), lbl('Reply after START', startText),
+    el('div', { className: 'row' }, el('button', { className: 'btn primary', onclick: save }, 'Save settings')),
+    el('div', { style: { borderTop: '1px solid var(--line)', margin: '4px 0' } }),
+    el('div', { className: 'row' }, addNum, el('button', { className: 'btn', onclick: () => {
+      const n = digits(addNum.value); if (n.length < 7) return toast('Enter a full number', 'err');
+      if (!optoutAdd(n, 'manual', activeId)) return toast('Already on the list');
+      addNum.value = ''; draw(); toast('Added to the opt-out list');
+    } }, 'Add')),
+    search, list);
   draw();
 };
 
@@ -5966,6 +6085,7 @@ const BACKUP_MAP = [
   ['ott_lead_seqs', 'wa_funnels', 'Follow-up sequences'],
   ['ott_offers', null, 'Auto offer posts'],
   ['ott_sig', null, 'Message signature'],
+  ['ott_optout', null, 'STOP opt-out list'],
   ['ott_notes', 'wa_notes', 'Chat notes'],
   ['ott_books', 'wa_books', 'Sales, purchases & expenses'],
   ['ott_deals', 'wa_deals', 'Deals & renewals'],
