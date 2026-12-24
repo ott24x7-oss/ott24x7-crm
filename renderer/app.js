@@ -17,7 +17,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_quick', 'ott_offers', 'ott_leads', 'ott_lead_seqs',
   'ott_invoice_cfg', 'ott_invoices', 'ott_invoice_items',
   'ott_reminders', 'ott_schedule', 'ott_memberadd', 'ott_sig', 'ott_notes', 'ott_books', 'ott_deals', 'ott_deal_cfg',
-  'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs', 'ott_optout'];
+  'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs', 'ott_optout',
+  'ott_voice_on', 'ott_voice_lang', 'ott_voice_heard'];
 const store = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set: (k, v) => {
