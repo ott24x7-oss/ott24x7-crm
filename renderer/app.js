@@ -1042,6 +1042,7 @@ function makeDraggable(win, handle) {
 function spin(t) { return t.replace(/\{([^{}]+)\}/g, (_, g) => { const o = g.split('|'); return o[Math.floor(Math.random() * o.length)]; }); }
 function withSignature(t) { const s = store.get('ott_sig', { on: false, text: '' }); return s.on && s.text ? `${t}\n${s.text}` : t; }
 async function sendText(number, text) {
+  if (optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us');
   const body = JSON.stringify(spin(withSignature(text)));
   const expr = `(async()=>{try{const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
@@ -1049,6 +1050,7 @@ async function sendText(number, text) {
 }
 async function isConnected() { try { return await waExec("(async()=>{try{return (await WPP.conn.isAuthenticated())===true}catch(e){return false}})()"); } catch { return false; } }
 async function sendMedia(number, dataUrl, caption, filename) {
+  if (optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us');
   const content = JSON.stringify(dataUrl);
   const cap = JSON.stringify(spin(withSignature(caption || '')));
@@ -3638,7 +3640,7 @@ function saveLead(it) {
 // Broadcast or Lead follow-ups. START puts them back. Numbers match on the last 10 digits so
 // 98xxxxxxxx and 9198xxxxxxxx are the same person.
 const OPTOUT_KEY = 'ott_optout';
-const OPTOUT_DEF = { on: true, reply: true, words: 'stop, unsubscribe, opt out, optout, band, band karo, band kro, बंद, बंद करो',
+const OPTOUT_DEF = { on: true, reply: true, block: false, words: 'stop, unsubscribe, opt out, optout, band, band karo, band kro, बंद, बंद करो',
   replyText: 'Done — you will not get these messages again. Reply START if you want them back.',
   startText: 'Welcome back — you will get our messages again.', list: [] };
 const optoutCfg = () => Object.assign({}, OPTOUT_DEF, store.get(OPTOUT_KEY, {}));
@@ -3648,11 +3650,35 @@ function optoutHas(n) { const t = optoutTail(n); if (t.length < 7) return false;
 function optoutAdd(number, word, accId, name) {
   const c = optoutCfg(); const t = optoutTail(number); if (t.length < 7 || c.list.some(x => optoutTail(x.number) === t)) return false;
   c.list.push({ number: digits(String(number)), name: name || '', word: word || 'manual', acc: accId || '', ts: Date.now() });
-  store.set(OPTOUT_KEY, c); return true;
+  store.set(OPTOUT_KEY, c); optoutSync(); return true;
 }
 function optoutRemove(number) {
   const c = optoutCfg(); const t = optoutTail(number); const n = c.list.length;
-  c.list = c.list.filter(x => optoutTail(x.number) !== t); store.set(OPTOUT_KEY, c); return c.list.length < n;
+  const gone = c.list.filter(x => optoutTail(x.number) === t);
+  c.list = c.list.filter(x => optoutTail(x.number) !== t); store.set(OPTOUT_KEY, c); optoutSync();
+  gone.forEach(x => { if (x.blocked) optoutBlock(x.blocked, x.number, false); });   // undo our own auto-block
+  return c.list.length < n;
+}
+// Every send path to a person checks this, so an opted-out number never gets anything this app
+// sends — on any account. Groups are never matched. Only the STOP/START confirmation bypasses it.
+const OPTOUT_RES = { ok: false, err: 'opted out (STOP)', optout: true };
+function optoutJid(x) {
+  const v = String(x || ''); if (/@(g\.us|broadcast|newsletter)$/.test(v)) return false;
+  if (/@lid$/.test(v)) return false;
+  return optoutHas(v.replace(/@.*$/, ''));
+}
+// Push the list into each account's page so the Autoreply BOT stays quiet for these numbers too.
+function optoutSync() {
+  const c = optoutCfg();
+  const tails = c.list.map(x => optoutTail(x.number)).filter(t => t.length >= 7);
+  const words = c.on ? String(c.words || '').split(',').map(optoutNorm).filter(Boolean) : [];
+  const js = `window.__ott_optout=${JSON.stringify(tails)};window.__ott_optwords=${JSON.stringify(words)};`;
+  document.querySelectorAll('webview[data-acc]').forEach(w => { if (w.dataset.injected) w.executeJavaScript(js).catch(() => {}); });
+}
+async function optoutBlock(accId, num, block) {
+  const jid = JSON.stringify(digits(String(num)) + '@c.us');
+  const fn = block ? 'blockContact' : 'unblockContact';
+  try { return await waExecOn(accId, `(async()=>{try{await WPP.blocklist.${fn}(${jid});return true}catch(e){return String(e)}})()`); } catch (e) { return String(e); }
 }
 function optoutHandle(accId, items) {
   const c = optoutCfg(); if (!c.on) return;
@@ -3665,17 +3691,21 @@ function optoutHandle(accId, items) {
     if (words.has(said)) {
       if (optoutAdd(num, said, accId, m.name)) {
         ch = true; toast(`${m.name || '+' + num} replied "${said}" — added to the opt-out list`);
-        if (c.reply && c.replyText) sendTextOn(accId, num, c.replyText).catch(() => {});
+        (async () => {
+          if (c.reply && c.replyText) { try { await sendTextOn(accId, num, c.replyText, true); } catch (_) {} }
+          if (c.block) { await sleep(1500); const r = await optoutBlock(accId, num, true); if (r === true) { const cc = optoutCfg(); const x = cc.list.find(y => optoutTail(y.number) === optoutTail(num)); if (x) { x.blocked = accId; store.set(OPTOUT_KEY, cc); } } }
+        })();
       }
     } else if (said === 'start' || said === 'subscribe') {
       const cur = optoutCfg().list.find(x => optoutTail(x.number) === optoutTail(num));
       // A catch-up scan can replay an old START; only a message newer than the STOP counts.
       if (cur && (!m.ts || m.ts > cur.ts) && optoutRemove(num)) {
         ch = true; toast(`${m.name || '+' + num} replied START — removed from the opt-out list`);
-        if (c.reply && c.startText) sendTextOn(accId, num, c.startText).catch(() => {});
+        if (c.reply && c.startText) sendTextOn(accId, num, c.startText, true).catch(() => {});
       }
     }
   }
+  if (ch) optoutSync();
   if (ch && openFeatureId === 'optout') refreshPanel('optout');
 }
 function markRepliedLeads(nums) {
@@ -4115,20 +4145,23 @@ function applyAutoreply(accId) {
   const cfg = store.get(`ott_ar_${accId}`, { on: false, rules: [], fallback: '' });
   const rules = cfg.on ? cfg.rules.filter(r => r.keyword && r.reply).map(r => ({ type: r.type || 'contains', keyword: r.keyword, reply: r.reply })) : [];
   const fallback = cfg.on ? (cfg.fallback || '') : '';
-  const js = `window.__ott_rules=${JSON.stringify(rules)};window.__ott_fallback=${JSON.stringify(fallback)};
+  const js = `${PH_RESOLVER};window.__ott_rules=${JSON.stringify(rules)};window.__ott_fallback=${JSON.stringify(fallback)};
     if(!window.__ott_ar){window.__ott_ar=true;try{WPP.on('chat.new_message',async(m)=>{try{
       if(!m||m.fromMe)return;const body=((m.body)||'').toLowerCase().trim();let matched=false;
+      var ow=window.__ott_optwords||[];if(ow.length&&ow.indexOf(body.replace(/[\\s.!?,;:'"*_~-]+/g,' ').trim())>=0)return;
+      var oo=window.__ott_optout||[];if(oo.length){var pn='';try{pn=String((await _ph(m.from))||(m.from&&m.from.server==='c.us'?m.from.user:'')||'').replace(/\\D/g,'').slice(-10);}catch(e){}if(pn.length>=7&&oo.indexOf(pn)>=0)return;}
       for(const r of (window.__ott_rules||[])){const k=(r.keyword||'').toLowerCase().trim();if(!k)continue;let hit=false;
         if(r.type==='exact')hit=body===k;else if(r.type==='startsWith')hit=body.startsWith(k);else if(r.type==='endsWith')hit=body.endsWith(k);else hit=body.includes(k);
         if(hit){await WPP.chat.sendTextMessage(m.from,r.reply,{});matched=true;break;}}
       if(!matched&&window.__ott_fallback){await WPP.chat.sendTextMessage(m.from,window.__ott_fallback,{});}
     }catch(e){}});}catch(e){}}`;
-  wv.executeJavaScript(js).catch(() => {});
+  wv.executeJavaScript(js).then(() => optoutSync()).catch(() => {});
 }
 
 // ================= exec/send on a specific account =================
 async function waExecOn(accId, expr) { const w = document.querySelector(`webview[data-acc="${accId}"]`); if (!w) throw new Error('no account'); return w.executeJavaScript(expr); }
-async function sendTextOn(accId, number, text) {
+async function sendTextOn(accId, number, text, force) {
+  if (!force && optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us'); const body = JSON.stringify(spin(withSignature(text)));
   const expr = `(async()=>{try{const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExecOn(accId, expr); } catch (e) { return { ok: false, err: String(e) }; }
@@ -4208,10 +4241,12 @@ async function postOffer(manual) {
   } finally { _autopostBusy = false; }
 }
 async function sendToJidOn(accId, jid, text) {
+  if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(text || ''));
   return waExecOnTimed(accId, `(async()=>{try{const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
 async function sendMediaToJidOn(accId, jid, dataUrl, caption, filename) {
+  if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(caption || '')), fn = JSON.stringify(filename || 'file');
   return waExecOnTimed(accId, `(async()=>{try{const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
@@ -4539,7 +4574,7 @@ RENDER.schedule = (b) => {
 // ================= STOP opt-out =================
 RENDER.optout = (b) => {
   const c = optoutCfg();
-  const on = chk(c.on), reply = chk(c.reply);
+  const on = chk(c.on), reply = chk(c.reply), block = chk(!!c.block);
   const words = el('input', { value: c.words });
   const replyText = el('textarea', { style: { minHeight: '60px' } }); replyText.value = c.replyText;
   const startText = el('textarea', { style: { minHeight: '48px' } }); startText.value = c.startText;
@@ -4548,8 +4583,8 @@ RENDER.optout = (b) => {
   const list = el('div', { className: 'rules' });
   const save = () => {
     const cur = optoutCfg();
-    store.set(OPTOUT_KEY, Object.assign(cur, { on: on.checked, reply: reply.checked, words: words.value.trim() || OPTOUT_DEF.words, replyText: replyText.value.trim(), startText: startText.value.trim() }));
-    toast('Opt-out settings saved');
+    store.set(OPTOUT_KEY, Object.assign(cur, { on: on.checked, reply: reply.checked, block: block.checked, words: words.value.trim() || OPTOUT_DEF.words, replyText: replyText.value.trim(), startText: startText.value.trim() }));
+    optoutSync(); toast('Opt-out settings saved');
   };
   const draw = () => {
     list.innerHTML = '';
@@ -4560,7 +4595,7 @@ RENDER.optout = (b) => {
     if (!total) { list.append(el('div', { className: 'muted empty-state' }, 'Nobody has opted out yet.')); return; }
     rows.slice(0, 300).forEach(x => list.append(el('div', { className: 'qr-item' },
       el('div', { className: 'txt' }, el('b', {}, '+' + x.number + (x.name ? ' · ' + x.name : '')),
-        el('div', { className: 'muted', style: { fontSize: '12px' } }, (x.word === 'manual' ? 'added by hand' : 'replied "' + x.word + '"') + ' · ' + new Date(x.ts).toLocaleString())),
+        el('div', { className: 'muted', style: { fontSize: '12px' } }, (x.word === 'manual' ? 'added by hand' : 'replied "' + x.word + '"') + (x.blocked ? ' · blocked' : '') + ' · ' + new Date(x.ts).toLocaleString())),
       el('button', { className: 'btn small ghost', onclick: async () => {
         if (!(await confirmModal('Remove from opt-out list?', '+' + x.number + ' will get Schedule, Broadcast and follow-up messages again.', 'Remove'))) return;
         optoutRemove(x.number); draw();
@@ -4569,11 +4604,13 @@ RENDER.optout = (b) => {
   };
   search.oninput = draw;
   b.append(
-    el('div', { className: 'fp-note' }, 'When a customer replies STOP (or any word below), their number is added here and skipped automatically by Schedule, Broadcast and Lead follow-ups. If they reply START, they are removed. Only the exact word counts — "stop" inside a longer message does not.'),
+    el('div', { className: 'fp-note' }, 'When a customer replies STOP (or any word below), their number is added here and this app never messages it again — on every WhatsApp account in this app. If they reply START, they are removed. Only the exact word counts — "stop" inside a longer message does not.'),
     chkRow(on, 'Watch replies for STOP words'),
     lbl('STOP words (comma separated)', words),
     chkRow(reply, 'Send a confirmation reply'),
     lbl('Reply after STOP', replyText), lbl('Reply after START', startText),
+    chkRow(block, 'Also block them on WhatsApp (off by default)'),
+    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Without blocking, the number is still never messaged by this app — Schedule, Broadcast, follow-ups, Direct Message, Deals and the Autoreply BOT all skip it, on every account. Blocking also stops their messages reaching you, and they cannot send START. Removing a number here unblocks it again.'),
     el('div', { className: 'row' }, el('button', { className: 'btn primary', onclick: save }, 'Save settings')),
     el('div', { style: { borderTop: '1px solid var(--line)', margin: '4px 0' } }),
     el('div', { className: 'row' }, addNum, el('button', { className: 'btn', onclick: () => {
@@ -5615,10 +5652,12 @@ function wrapSel(ta, before, after) {
   ta.focus(); ta.selectionStart = s + before.length; ta.selectionEnd = s + before.length + sel.length;
 }
 async function sendToJid(jid, text) {
+  if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(withSignature(text)));
   return waExec(`(async()=>{try{const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
 async function sendMediaToJid(jid, dataUrl, caption, filename) {
+  if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(withSignature(caption || ''))), fn = JSON.stringify(filename || 'file');
   return waExec(`(async()=>{try{const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
