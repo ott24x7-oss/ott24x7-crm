@@ -4289,7 +4289,17 @@ async function runSchedule(job) {
       const cur = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!cur) break;
       // Count the send even if the user paused meanwhile; the pause applies before the next number.
-      schedPatch(cur.id, { idx: idx + 1, ok: (cur.ok || 0) + (r.ok ? 1 : 0), fail: (cur.fail || 0) + (r.ok ? 0 : 1), dayKey: today, dayCount: dayCount + 1, hourKey: hour, hourCount: hourCount + 1 });
+      const streak = r.ok ? 0 : (cur.failStreak || 0) + 1;
+      schedPatch(cur.id, { idx: idx + 1, ok: (cur.ok || 0) + (r.ok ? 1 : 0), fail: (cur.fail || 0) + (r.ok ? 0 : 1), failStreak: streak, dayKey: today, dayCount: dayCount + 1, hourKey: hour, hourCount: hourCount + 1 });
+      // Several failures in a row usually mean the account is restricted or logged out, or the
+      // list is bad. Stop before it gets worse; the user checks and presses Resume.
+      if (cur.stopAfter > 0 && streak >= cur.stopAfter) {
+        const why = `auto-paused: ${streak} failed in a row` + (r.err ? ` (${String(r.err).slice(0, 60)})` : '') + ' — check the account and the numbers, then Resume';
+        schedPatch(cur.id, { status: 'paused', note: why }); schedRedraw();
+        toast(`Schedule paused: ${streak} messages failed in a row`, 'err');
+        try { new Notification(BRAND.name + ' · Schedule paused', { body: `${streak} messages failed in a row on ${cur.accName || 'this account'}. Check WhatsApp, then press Resume.` }); } catch (_) {}
+        break;
+      }
       schedRedraw();
       if (idx + 1 < cur.numbers.length) await sleep((cur.delayMin + Math.random() * Math.max(0, cur.delayMax - cur.delayMin)) * 1000);
     }
@@ -4418,6 +4428,7 @@ RENDER.schedule = (b) => {
   // Safe defaults for a WhatsApp account: 2 per hour, 35 per day. 0 turns a limit off.
   const limit = el('input', { type: 'number', value: '35', min: '0', placeholder: '0 = no limit' });
   const hourly = el('input', { type: 'number', value: '2', min: '0', placeholder: '0 = no limit' });
+  const stopAfter = el('input', { type: 'number', value: '3', min: '0', placeholder: '0 = off' });
   const night = chk(true);
   // Opt-out line added under the message, so people know how to stop it (STOP is handled by the STOP Opt-out tool).
   const OPT_DEF = 'Reply STOP to stop these messages.';
@@ -4436,7 +4447,7 @@ RENDER.schedule = (b) => {
   const cancelEdit = el('button', { className: 'btn ghost', style: { display: 'none' }, onclick: () => resetForm() }, 'Cancel edit');
   const saveBtn = el('button', { className: 'btn primary', onclick: () => save() }, 'Schedule broadcast');
   const resetForm = () => {
-    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2'; night.checked = true; optOn.checked = true; optTxt.value = OPT_DEF; optTxt.disabled = false;
+    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2'; stopAfter.value = '3'; night.checked = true; optOn.checked = true; optTxt.value = OPT_DEF; optTxt.disabled = false;
     saveBtn.textContent = 'Schedule broadcast'; cancelEdit.style.display = 'none'; title.style.display = 'none';
   };
   const startEdit = (j) => {
@@ -4445,7 +4456,7 @@ RENDER.schedule = (b) => {
     editId = j.id;
     numbers.value = j.numbers.slice(j.idx || 0).join('\n');   // only the numbers not sent yet
     msg.value = j.message; when.value = localInput(j.when);
-    dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night;
+    stopAfter.value = String(j.stopAfter || 0); dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night;
     optOn.checked = !!j.optNote; optTxt.value = j.optNote || OPT_DEF; optTxt.disabled = !optOn.checked;
     title.textContent = (j.idx ? `Editing — ${j.idx} already sent, ${j.numbers.length - j.idx} left` : 'Editing scheduled broadcast');
     title.style.display = ''; saveBtn.textContent = 'Save changes'; cancelEdit.style.display = '';
@@ -4456,7 +4467,7 @@ RENDER.schedule = (b) => {
     if (!nums.length) return toast('Add numbers', 'err'); if (!msg.value.trim()) return toast('Write a message', 'err');
     if (!when.value) return toast('Pick a date & time', 'err'); const t = new Date(when.value).getTime();
     if (isNaN(t)) return toast('Pick a valid time', 'err');
-    const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9), lim = Math.max(0, Math.floor(+limit.value || 0)), hlim = Math.max(0, Math.floor(+hourly.value || 0));
+    const dmin = Math.max(1, +dMin.value || 4), dmax = Math.max(dmin, +dMax.value || 9), lim = Math.max(0, Math.floor(+limit.value || 0)), sa = Math.max(0, Math.floor(+stopAfter.value || 0)), hlim = Math.max(0, Math.floor(+hourly.value || 0));
     const optNote = optOn.checked ? optTxt.value.trim() : '';
     const jobs = store.get('ott_schedule', []);
     if (editId) {
@@ -4464,13 +4475,13 @@ RENDER.schedule = (b) => {
       if (!j) { resetForm(); draw(); return toast('That schedule no longer exists', 'err'); }
       if (j.status === 'sending') return toast('It started sending — pause it first', 'err');
       // Already-sent numbers are folded into prevSent so the list holds only what is left.
-      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, optNote, note: '' });
+      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, stopAfter: sa, failStreak: 0, night: night.checked, optNote, note: '' });
       if (j.status !== 'paused') j.status = 'pending';
       store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw();
       return toast(t <= Date.now() && j.status === 'pending' ? 'Saved — sending starts in a few seconds' : 'Changes saved');
     }
     if (t <= Date.now()) return toast('Pick a future time', 'err');
-    jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, night: night.checked, optNote, idx: 0, status: 'pending', ok: null });
+    jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, stopAfter: sa, failStreak: 0, night: night.checked, optNote, idx: 0, status: 'pending', ok: null });
     store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw(); toast('Broadcast scheduled');
   };
   const list = el('div', { className: 'rules' });
@@ -4486,6 +4497,7 @@ RENDER.schedule = (b) => {
       if (done) bits.push(`${done}/${total} done${j.ok != null ? ` · ${j.ok} sent` : ''}`); else if (j.ok != null) bits.push(`${j.ok} sent`);
       if (j.hourlyLimit > 0) bits.push(`max ${j.hourlyLimit}/hour`);
       if (j.night) bits.push('no sends 10 PM–8 AM');
+      if (j.stopAfter > 0) bits.push(`auto-pause after ${j.stopAfter} fails`);
       if (j.optNote) bits.push('STOP line on');
       if (j.skipped) bits.push(`${j.skipped} opted out, skipped`);
       if (j.dailyLimit > 0) bits.push(`max ${j.dailyLimit}/day · today ${today}`);
@@ -4494,7 +4506,7 @@ RENDER.schedule = (b) => {
       const acts = [];
       if (j.status === 'pending' || j.status === 'sending') acts.push(btn('Pause', () => { schedPatch(j.id, { status: 'paused' }); draw(); toast(j.status === 'sending' ? 'Pausing after the current message' : 'Paused'); }));
       if (j.status === 'paused' || (j.status === 'failed' && (j.idx || 0) < j.numbers.length)) acts.push(btn('Resume', () => {
-        schedPatch(j.id, { status: 'pending', note: '' }); draw();
+        schedPatch(j.id, { status: 'pending', note: '', failStreak: 0 }); draw();
         toast(new Date(j.when).getTime() <= Date.now() ? 'Resumed — sending starts in a few seconds' : 'Resumed — sends at ' + new Date(j.when).toLocaleString());
       }, ''));
       if (j.status === 'pending' || j.status === 'paused' || j.status === 'failed') acts.push(btn('Edit', () => startEdit(j)));
@@ -4513,8 +4525,8 @@ RENDER.schedule = (b) => {
     title,
     lbl('Numbers', numbers), el('div', { className: 'row' }, importBtn(numbers)), lbl('Message', msg),
     el('div', { className: 'row' }, lbl('Send at', when), lbl('Delay min', dMin), lbl('Delay max', dMax)),
-    el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit)),
-    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. 0 = no limit.'),
+    el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit), lbl('Pause after fails in a row', stopAfter)),
+    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. If messages keep failing (3 in a row by default), the schedule pauses itself so you can check. 0 = off.'),
     chkRow(night, 'Pause at night (10 PM – 8 AM) — the rest continues in the morning'),
     chkRow(optOn, 'Add an opt-out line at the end of the message'),
     optTxt,
