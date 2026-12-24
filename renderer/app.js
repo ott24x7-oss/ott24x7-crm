@@ -4418,10 +4418,10 @@ RENDER.schedule = (b) => {
   // Safe defaults for a WhatsApp account: 2 per hour, 35 per day. 0 turns a limit off.
   const limit = el('input', { type: 'number', value: '35', min: '0', placeholder: '0 = no limit' });
   const hourly = el('input', { type: 'number', value: '2', min: '0', placeholder: '0 = no limit' });
-  const night = el('input', { type: 'checkbox', checked: true, style: { width: 'auto' } });
+  const night = chk(true);
   // Opt-out line added under the message, so people know how to stop it (STOP is handled by the STOP Opt-out tool).
   const OPT_DEF = 'Reply STOP to stop these messages.';
-  const optOn = el('input', { type: 'checkbox', checked: true, style: { width: 'auto' } });
+  const optOn = chk(true);
   const optTxt = el('input', { value: OPT_DEF, maxLength: 120 });
   optOn.onchange = () => { optTxt.disabled = !optOn.checked; };
   // Arrived from the in-chat widget: prefill the customer so only the message is left to write.
@@ -4515,8 +4515,8 @@ RENDER.schedule = (b) => {
     el('div', { className: 'row' }, lbl('Send at', when), lbl('Delay min', dMin), lbl('Delay max', dMax)),
     el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit)),
     el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. 0 = no limit.'),
-    el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '10px' } }, night, 'Pause at night (10 PM – 8 AM) — the rest continues in the morning'),
-    el('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '10px' } }, optOn, 'Add an opt-out line at the end of the message'),
+    chkRow(night, 'Pause at night (10 PM – 8 AM) — the rest continues in the morning'),
+    chkRow(optOn, 'Add an opt-out line at the end of the message'),
     optTxt,
     el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Whoever replies STOP goes on the opt-out list and is skipped automatically. See Tools → STOP Opt-out.'),
     el('div', { className: 'row' }, saveBtn, cancelEdit),
