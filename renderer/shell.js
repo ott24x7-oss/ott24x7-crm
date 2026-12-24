@@ -141,6 +141,7 @@
       { name: 'Add WhatsApp account', hint: 'Account', run: () => addAccount() },
       ...accounts.map((a) => ({ name: 'Switch to ' + accLabel(a.id), hint: 'Account', run: () => switchAccount(a.id) })),
       { name: 'Change colour theme', hint: 'Settings', run: () => openThemePicker() },
+      ...(window.voiceGuide ? [{ name: voiceGuide.isOn() ? 'Turn voice guide off' : 'Turn voice guide on', hint: 'Settings', run: () => voiceGuide.toggle() }] : []),
       { name: 'Check for updates', hint: 'Settings', run: () => { const v = document.getElementById('verBadge'); if (v) v.click(); } },
       { name: 'Toggle sidebar', hint: 'View', run: () => setRailCollapsed(!document.body.classList.contains('rail-collapsed')) },
     ];

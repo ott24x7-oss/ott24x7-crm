@@ -1,7 +1,8 @@
 // ================= voice guide =================
 // A short spoken guide (EN / हिन्दी) for the licence screen, the first WhatsApp link and every
 // feature panel. Each clip plays by itself once, the first time that screen opens; the chip
-// replays it, switches language or turns the guide off. UI only: it watches the screens the
+// replays it, switches language or turns the guide off for good (the chip goes away too; the
+// headset button in the top bar and Ctrl+K bring it back). UI only: it watches the screens the
 // app already shows and never touches feature data. Clips live in renderer/voice/<key>-<lang>.mp3.
 
 (function () {
@@ -14,7 +15,8 @@
 
   const ls = {
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
+    // store.set also writes the durable file, so the choice survives app updates.
+    set(k, v) { try { store.set(k, v); } catch (_) {} },
   };
   let enabled = ls.get(S_ON, true) !== false;
   let lang = ls.get(S_LANG, null);
@@ -43,7 +45,7 @@
       <span class="vg-copy"><small></small><b></b></span>
     </button>
     <button type="button" class="vg-lang" title="Switch guide language" aria-label="Switch guide language"></button>
-    <button type="button" class="vg-mute" title="Turn the voice guide off" aria-label="Turn the voice guide off">${IC_OFF}</button>`;
+    <button type="button" class="vg-mute" title="Turn the voice guide off permanently" aria-label="Turn the voice guide off permanently">${IC_OFF}<span>Turn off</span></button>`;
   const mainBtn = chip.querySelector('.vg-main'), langBtn = chip.querySelector('.vg-lang'), muteBtn = chip.querySelector('.vg-mute');
 
   // Sit just right of the feature sidebar so no menu item is covered (the sidebar can collapse).
@@ -54,17 +56,29 @@
   }
   function draw() {
     place();
-    chip.classList.toggle('hidden', !key);
+    chip.classList.toggle('hidden', !key || !enabled);
     chip.classList.toggle('is-playing', playing);
-    chip.classList.toggle('is-off', !enabled);
     chip.classList.toggle('on-gate', key === 'gate');
     chip.querySelector('.vg-ico').innerHTML = playing ? IC_STOP : IC_PLAY;
-    chip.querySelector('.vg-copy small').textContent = playing ? (lang === 'hi' ? 'Guide बोल रही है' : 'Guide speaking') : enabled ? 'Voice guide' : 'Guide is off · tap to play';
+    chip.querySelector('.vg-copy small').textContent = playing ? (lang === 'hi' ? 'Guide बोल रही है' : 'Guide speaking') : 'Voice guide';
     chip.querySelector('.vg-copy b').textContent = key ? titleFor(key) : '';
     mainBtn.setAttribute('aria-label', playing ? 'Stop the voice guide' : 'Play the voice guide for this screen');
     langBtn.textContent = lang === 'hi' ? 'हि' : 'EN';
-    muteBtn.style.display = enabled ? '' : 'none';
+    const top = $('#guideBtn');
+    if (top) {
+      top.classList.toggle('off', !enabled);
+      top.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+      top.title = enabled ? 'Voice guide on. Click to turn it off permanently' : 'Voice guide off. Click to turn it on';
+    }
   }
+  function setEnabled(on) {
+    enabled = on;
+    ls.set(S_ON, on);
+    clearTimeout(timer);
+    stop();
+    if (typeof toast === 'function') toast(on ? 'Voice guide on' : 'Voice guide off. Turn it back on from the headset button in the top bar.');
+  }
+  window.voiceGuide = { isOn: () => enabled, toggle: () => setEnabled(!enabled) };
 
   // ----- playback -----
   function clearUnlock() { if (unlock) { unlock(); unlock = null; } }
@@ -100,7 +114,6 @@
 
   mainBtn.addEventListener('click', () => {
     if (playing) return stop();
-    if (!enabled) { enabled = true; ls.set(S_ON, true); }
     play(key);
   });
   langBtn.addEventListener('click', () => {
@@ -108,11 +121,7 @@
     ls.set(S_LANG, lang);
     if (playing) play(key); else draw();
   });
-  muteBtn.addEventListener('click', () => {
-    enabled = false; ls.set(S_ON, false);
-    stop();
-    if (typeof toast === 'function') toast('Voice guide off. Tap the guide chip to hear it again.');
-  });
+  muteBtn.addEventListener('click', () => setEnabled(false));
 
   // ----- which screen is showing -----
   function currentKey() {
@@ -128,15 +137,18 @@
     const k = currentKey();
     if (k === key) return;
     key = k;
+    enabled = ls.get(S_ON, true) !== false; // the durable copy is restored after this script loads
     stop();
     clearTimeout(timer);
-    if (k && enabled && !ls.get(S_HEARD, []).includes(k)) timer = setTimeout(() => { if (key === k) play(k); }, 700);
+    if (k && enabled && !ls.get(S_HEARD, []).includes(k)) timer = setTimeout(() => { if (key === k && enabled && ls.get(S_ON, true) !== false) play(k); }, 700);
   }
   let pending = 0;
   const schedule = () => { if (!pending) pending = setTimeout(() => { pending = 0; sync(); }, 30); };
 
   function start() {
     document.body.append(chip);
+    const top = $('#guideBtn');
+    if (top) top.addEventListener('click', () => setEnabled(!enabled));
     draw();
     const mo = new MutationObserver(schedule);
     ['#gate', '#app', '#featurePanel', '#waEmpty'].forEach((s) => {
