@@ -4474,6 +4474,13 @@ function setJobStatus(key, id, status, extra) { const arr = store.get(key, []); 
 // A scheduled broadcast keeps its place (job.idx) so it can pause, stop at a daily limit
 // and carry on later. Older jobs without idx/dailyLimit start at 0 with no limit.
 const _schedRunning = new Set();
+const _schedSending = new Set();   // jobs with a message going out right now; saving an edit waits for it
+// Numbers typed in the edit form, minus those the job got through while the form was open.
+function schedUnsent(typed, handled) {
+  const skip = new Map();
+  for (const n of handled) { const d = digits(n); skip.set(d, (skip.get(d) || 0) + 1); }
+  return typed.filter((n) => { const d = digits(n), c = skip.get(d) || 0; if (c) skip.set(d, c - 1); return !c; });
+}
 let _schedRedraw = null;   // set by the open Schedule panel; redraws only its list
 function schedRedraw() { try { if (_schedRedraw) _schedRedraw(); refreshRailBadges(); } catch (_) {} }
 // Night pause: no sends from 22:00 to 08:00 local time when job.night is on.
@@ -4534,7 +4541,9 @@ async function runSchedule(job) {
         // Opted out: skip without a send, without a delay and without using up the limits.
         schedPatch(j.id, { idx: idx + 1, skipped: (j.skipped || 0) + 1 }); schedRedraw(); continue;
       }
-      const r = await sendTextOn(j.accId, j.numbers[idx], j.optNote ? j.message + '\n\n' + j.optNote : j.message);
+      let r; _schedSending.add(j.id);
+      try { r = await sendTextOn(j.accId, j.numbers[idx], j.optNote ? j.message + '\n\n' + j.optNote : j.message); }
+      finally { _schedSending.delete(j.id); }
       const cur = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!cur) break;
       // Count the send even if the user paused meanwhile; the pause applies before the next number.
@@ -4691,6 +4700,7 @@ RENDER.schedule = (b) => {
     pendingChatAction = null;
   }
   let editId = null;   // id of the job being edited, or null when creating
+  let editIdx = 0, editWhen = '';   // where the job stood, and its time, when the form was opened
   const localInput = (iso) => { const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
   const title = el('div', { className: 'muted', style: { fontSize: '12px', fontWeight: '600', display: 'none' } });
   const cancelEdit = el('button', { className: 'btn ghost', style: { display: 'none' }, onclick: () => resetForm() }, 'Cancel edit');
@@ -4702,9 +4712,9 @@ RENDER.schedule = (b) => {
   const startEdit = (j) => {
     // A running job must be paused first so the send loop and the edit cannot race.
     if (j.status === 'sending') return toast('Pause it first, then edit', 'err');
-    editId = j.id;
+    editId = j.id; editIdx = j.idx || 0; editWhen = localInput(j.when);
     numbers.value = j.numbers.slice(j.idx || 0).join('\n');   // only the numbers not sent yet
-    msg.value = j.message; when.value = localInput(j.when);
+    msg.value = j.message; when.value = editWhen;
     stopAfter.value = String(j.stopAfter || 0); dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night;
     optOn.checked = !!j.optNote; optTxt.value = j.optNote || OPT_DEF; optTxt.disabled = !optOn.checked;
     title.textContent = (j.idx ? `Editing — ${j.idx} already sent, ${j.numbers.length - j.idx} left` : 'Editing scheduled broadcast');
@@ -4723,11 +4733,18 @@ RENDER.schedule = (b) => {
       const j = jobs.find(x => x.id === editId);
       if (!j) { resetForm(); draw(); return toast('That schedule no longer exists', 'err'); }
       if (j.status === 'sending') return toast('It started sending — pause it first', 'err');
+      if (_schedSending.has(j.id)) return toast('A message is going out right now — try again in a few seconds', 'err');
+      // The schedule may have sent more while the form was open. Those people must not get it twice.
+      const handled = j.numbers.slice(editIdx, j.idx || 0), left = schedUnsent(nums, handled);
+      if (!left.length) return toast('Everyone on this list already got the message', 'err');
+      // An untouched time keeps the job's own next run, which may have moved on since the form was opened.
+      const at = when.value === editWhen ? { when: j.when, firstWhen: j.firstWhen || j.when } : { when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString() };
+      const dup = nums.length - left.length;
       // Already-sent numbers are folded into prevSent so the list holds only what is left.
-      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: nums, idx: 0, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, stopAfter: sa, failStreak: 0, night: night.checked, optNote, note: '' });
+      Object.assign(j, { prevSent: (j.prevSent || 0) + (j.idx || 0), numbers: left, idx: 0, message: msg.value.trim(), ...at, delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, stopAfter: sa, failStreak: 0, night: night.checked, optNote, note: '' });
       if (j.status !== 'paused') j.status = 'pending';
       store.set('ott_schedule', jobs); resetForm(); draw(); schedRedraw();
-      return toast(t <= Date.now() && j.status === 'pending' ? 'Saved — sending starts in a few seconds' : 'Changes saved');
+      return toast((new Date(j.when).getTime() <= Date.now() && j.status === 'pending' ? 'Saved — sending starts in a few seconds' : 'Changes saved') + (dup ? ` · ${dup} already sent while you were editing, not repeated` : ''));
     }
     if (t <= Date.now()) return toast('Pick a future time', 'err');
     jobs.push({ id: 's' + Date.now(), accId: activeId, accName: acc ? acc.name : '', numbers: nums, message: msg.value.trim(), when: new Date(t).toISOString(), firstWhen: new Date(t).toISOString(), delayMin: dmin, delayMax: dmax, dailyLimit: lim, hourlyLimit: hlim, stopAfter: sa, failStreak: 0, night: night.checked, optNote, idx: 0, status: 'pending', ok: null });
