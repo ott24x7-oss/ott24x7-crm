@@ -18,6 +18,17 @@
     translate: async (t) => ({ text: t }),
     openExternal: async (u) => window.open(u, '_blank'),
   };
+  // Browser preview stub for the CommentFlow card; it never performs network requests.
+  let cfConnected = false, cfId = 'preview-commentflow', cfCursor = 0;
+  const cfLeads = Array.from({ length: 3 }, (_, i) => ({ id: `preview-${i + 1}`, name: `Preview Lead ${i + 1}`, phone: `9190000000${String(i + 1).padStart(2, '0')}`, igUsername: `preview${i + 1}`, stage: 'new', status: 'open', consentAt: new Date().toISOString(), updatedAt: new Date().toISOString(), optedOut: false }));
+  Object.assign(known, {
+    commentflowStatus: async () => ({ ok: true, connected: cfConnected, ...(cfConnected ? { connectionId: cfId } : {}) }),
+    commentflowConnect: async (key) => { if (!/^cfw_live_[A-Za-z0-9_-]{16,200}$/.test(String(key || '').trim())) return { ok: false, code: 'bad_format' }; cfConnected = true; cfCursor = 0; return { ok: true, connectionId: cfId }; },
+    commentflowTest: async () => ({ ok: cfConnected, ...(cfConnected ? {} : { code: 'not_connected' }) }),
+    commentflowPage: async ({ cursor = '', limit = 100 } = {}) => { if (!cfConnected) return { ok: false, code: 'not_connected' }; const at = Number(cursor) || 0, data = cfLeads.slice(at, at + Math.min(100, limit)); cfCursor = at + data.length; return { ok: true, data, nextCursor: String(cfCursor), hasMore: cfCursor < cfLeads.length }; },
+    commentflowSendOptouts: async (phones) => ({ ok: cfConnected, saved: Array.isArray(phones) ? phones.length : 0 }),
+    commentflowDisconnect: async () => { cfConnected = false; return { ok: true }; },
+  });
   window.ott = new Proxy(known, {
     get(t, k) {
       if (k in t) return t[k];
