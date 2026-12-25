@@ -1269,3 +1269,72 @@ body.resizing webview { pointer-events: none !important; }
 @keyframes vgIn { from { opacity: 0; transform: translateY(8px); } }
 @keyframes vgInC { from { opacity: 0; transform: translate(-50%, 8px); } }
 @media (prefers-reduced-motion: reduce) { .vg, .vg-bars i { animation: none; } .vg-bars i { height: 10px; } }
+
+/* WhatsApp Cloud API workspace layout */
+.ca-content { display: grid; gap: 12px; min-width: 0; }
+.ca-content { container-type: inline-size; }
+.ca-card { display: grid; gap: 9px; padding: 13px; min-width: 0; }
+.ca-tabs, .ca-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ca-step { display: grid; gap: 6px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.ca-step:last-child { border-bottom: 0; }
+.ca-step p { margin: 5px 0; overflow-wrap: anywhere; }
+.ca-card code { color: var(--text); overflow-wrap: anywhere; }
+.ca-status { display: inline-flex; padding: 3px 8px; border-radius: 20px; font-size: 11px; font-weight: 650; border: 1px solid var(--line); }
+.ca-status-approved { color: var(--green-soft); background: color-mix(in oklab, var(--green) 15%, var(--panel)); }
+.ca-status-rejected { color: var(--danger); background: color-mix(in oklab, var(--danger) 12%, var(--panel)); }
+.ca-status-pending { color: var(--warn); background: color-mix(in oklab, var(--warn) 13%, var(--panel)); }
+.ca-bubble { width: fit-content; max-width: min(76%, 560px); padding: 9px 12px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel-2); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ca-bubble.out { align-self: flex-end; border-color: color-mix(in oklab, var(--green) 35%, var(--line)); background: color-mix(in oklab, var(--green) 12%, var(--panel)); }
+.ca-bubble small { display: block; margin-top: 5px; color: var(--muted); }
+.ca-inbox-layout { display: grid; grid-template-columns: minmax(190px, 30%) minmax(0, 1fr); gap: 12px; min-width: 0; }
+.ca-inbox-layout > * { min-width: 0; }
+.ca-inbox-layout .ca-data { min-width: 0; }
+.ca-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.ca-data { display: grid; gap: 9px; min-width: 0; }
+.ca-inbox-layout > *, .ca-setup-layout > * { align-content: start; }
+.ca-setup-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.ca-broadcast-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, .9fr); gap: 12px; }
+.ca-broadcast-layout > * { min-width: 0; }
+.ca-rate-table { display: grid; gap: 8px; }
+.ca-rate-row { display: grid; grid-template-columns: minmax(56px, .5fr) repeat(2, minmax(0, 1fr)) auto; gap: 8px; align-items: end; }
+.ca-row { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(90px, .5fr) minmax(100px, 1fr); gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.ca-good { color: var(--green-soft); }
+.ca-bad { color: var(--danger); }
+.ca-badge { border-radius: 999px; padding: 2px 7px; background: var(--green); color: var(--panel); font-size: 11px; }
+.ca-chatlist, .ca-thread { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; background: var(--panel); }
+.ca-chatlist { display: grid; align-content: start; gap: 6px; max-height: 65vh; overflow: auto; }
+.ca-chat { display: grid; gap: 4px; text-align: left; padding: 10px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius-sm); cursor: pointer; }
+.ca-chat.active { border-color: var(--green); }
+.ca-chat small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ca-thread { display: flex; flex-direction: column; gap: 9px; }
+.ca-messages { display: flex; flex-direction: column; gap: 8px; min-height: 260px; max-height: 52vh; overflow: auto; padding: 8px; border-radius: var(--radius-sm); background: var(--sunken); }
+.ca-thread textarea { min-height: 72px; resize: vertical; }
+.ca-content input, .ca-content select { min-width: 0; }
+.ca-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.fp-body label.ca-check, .ca-modal label.ca-check { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.ca-check input { flex: none; }
+.ca-card > *, .ca-h, .ca-note, .ca-list, .ca-who > * { min-width: 0; }
+.ca-h { margin: 0; font-size: 14px; }
+.ca-note { margin: 0; }
+.ca-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.ca-who { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ca-card > p, .ca-thread p { margin: 0; }
+.ca-error { color: var(--danger); }
+.ca-error:empty { display: none; }
+.ca-content [aria-invalid] { border-color: var(--danger); }
+.ca-content > .ca-data:empty { display: none; }
+.ca-copy { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.ca-health { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.ca-health b { text-align: right; overflow-wrap: anywhere; }
+.ca-health small { grid-column: 1 / -1; }
+.ca-counts { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ca-counts b { color: var(--text); }
+.ca-people { display: grid; }
+.ca-person { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.ca-person > div { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ca-chat-top { display: flex; justify-content: space-between; gap: 8px; }
+.ca-chat-top b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ca-back { display: none; }
+@container (max-width: 899px) { .ca-broadcast-layout { grid-template-columns: 1fr; } }
+@container (max-width: 699px) { .ca-inbox-layout { grid-template-columns: 1fr; } .ca-inbox-layout.has-selection > :first-child { display: none; } .ca-inbox-layout:not(.has-selection) > .ca-thread { display: none; } .ca-back { display: inline-flex; } .ca-grid, .ca-setup-layout { grid-template-columns: 1fr; } .ca-bubble { max-width: 92%; } }
+@media (prefers-reduced-motion: reduce) { .ca-content *, .ca-content *::before, .ca-content *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }

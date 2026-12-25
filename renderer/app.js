@@ -77,6 +77,7 @@ const FEATURES = [
   { id: 'leads', name: 'Lead Manager', icon: IC.lead, impl: true },
   { id: 'invoice', name: 'Invoice', icon: IC.invoice, impl: true },
   { id: 'broadcast', name: 'Broadcast', icon: IC.broadcast, impl: true },
+  { id: 'cloudapi', name: 'Cloud API', icon: IC.chats, impl: true },
   { id: 'gbroadcast', name: 'Group Broadcast', icon: IC.group, impl: true },
   { id: 'autoreply', name: 'Autoreply BOT', icon: IC.bot, impl: true },
   { id: 'guard', name: 'Group Guard', icon: IC.shield, impl: true },
@@ -105,7 +106,7 @@ const FEATURES = [
 // Sidebar grouping (owner's review): the four jobs a shop owner actually does.
 // Anything not listed here falls into Tools, so a new feature can never go missing.
 const RAIL_GROUPS = [
-  ['sell', 'Sell', ['broadcast', 'gbroadcast', 'autopost', 'status']],
+  ['sell', 'Sell', ['broadcast', 'gbroadcast', 'autopost', 'status', 'cloudapi']],
   ['reply', 'Reply', ['autoreply', 'quick', 'schedule', 'reminder']],
   ['manage', 'Manage', ['leads', 'deals', 'invoice', 'notes']],
 ];
@@ -943,9 +944,9 @@ let openFeatureId = null;
 let _fpPrevFocus = null;
 // Features that do not touch WhatsApp at all. Backup in particular must work on a fresh
 // machine, before any account has been connected — that is exactly when you restore.
-const NO_ACCOUNT_NEEDED = new Set(['backup', 'home']);
+const NO_ACCOUNT_NEEDED = new Set(['backup', 'home', 'cloudapi']);
 // Big jobs get a large workspace instead of the side drawer.
-const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice']);
+const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice', 'cloudapi']);
 
 function openFeature(f) {
   if (!NO_ACCOUNT_NEEDED.has(f.id) && !activeWv()) return toast('Add a WhatsApp account first', 'err');
@@ -954,7 +955,7 @@ function openFeature(f) {
   openFeatureId = f.id;
   document.querySelectorAll('.rail-item').forEach(x => x.classList.toggle('active', x.dataset.fid === f.id));
   $('#fpTitle').textContent = f.name;
-  const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' ? '' : accLabel(activeId);
+  const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' || f.id === 'cloudapi' ? '' : accLabel(activeId);
   const body = $('#fpBody');
   // A panel whose job is still running keeps its exact screen (log, progress, Stop): it is
   // parked when another panel opens and put back when you return, instead of re-rendered.
@@ -2357,19 +2358,66 @@ function emptyState(title, text, actions) {
     actions && actions.length ? el('div', { className: 'es-acts' }, ...actions) : null);
 }
 
-// Filter the LIVE WhatsApp chat list by clicking its native filter chip (like WA CRM).
-function chatFilter(name) {
+// Filter the LIVE WhatsApp chat list through the engine. This used to click WhatsApp's own
+// filter chips, which broke whenever WhatsApp renamed or moved them, and Chats, Contacts and
+// Non-contacts never had a chip to click.
+const CHAT_FILTERS = {
+  all: ['All', 'all'], unread: ['Unread', 'unread'], groups: ['Groups', 'group'],
+  chats: ['Chats', 'personal'], contacts: ['Contacts', 'contact'], noncontacts: ['Non-contacts', 'non_contact'],
+};
+// Runs inside the WhatsApp page. Asks WhatsApp for the filter first; if WhatsApp does not
+// confirm it, works out the matching chats and shows exactly those.
+async function applyChatFilterInPage(kind, labelId) {
+  const W = window.WPP;
+  if (!W || !W.chat || typeof W.chat.setChatList !== 'function') return { state: 'notready' };
+  if (!(await W.conn.isAuthenticated())) return { state: 'notlinked' };
+  const run = window.__ottFilterRun = (window.__ottFilterRun || 0) + 1;
+  if (kind === 'all') { await W.chat.setChatList('all'); return { state: 'ok' }; }
+  if (!window.__ottFilterInit) {
+    window.__ottFilterInit = true;
+    W.on('chat.active_filter', (f) => { window.__ottFilter = f || {}; });
+  }
+  const confirmed = () => {
+    const f = window.__ottFilter || {};
+    return f.kind === kind && (kind !== 'labels' || String(f.label) === String(labelId));
+  };
+  try {
+    await W.chat.setChatList(kind, kind === 'labels' ? [labelId] : undefined);
+    for (let i = 0; i < 10 && !confirmed(); i++) await new Promise((r) => setTimeout(r, 100));
+  } catch (e) { /* this WhatsApp build has no such filter: use the list below */ }
+  if (run !== window.__ottFilterRun) return { state: 'replaced' };
+  if (confirmed()) return { state: 'ok' };
+
+  const isGroup = (c) => !!(c.isGroup || c.id.server === 'g.us');
+  const isPerson = (c) => c.id.server === 'c.us' || c.id.server === 'lid';
+  const isSaved = (c) => !!(c.contact && (c.contact.isMyContact || c.contact.isAddressBookContact));
+  const match = {
+    unread: (c) => c.unreadCount > 0 || c.unreadCount === -1 || c.markedUnread === true,
+    group: isGroup,
+    personal: isPerson,
+    contact: (c) => isPerson(c) && isSaved(c),
+    non_contact: (c) => isPerson(c) && !isSaved(c),
+    labels: () => true,
+  }[kind];
+  const chats = await W.chat.list(kind === 'labels' ? { withLabels: [labelId] } : {});
+  const ids = chats.filter((c) => c && c.id && match(c)).map((c) => c.id._serialized || String(c.id));
+  if (run !== window.__ottFilterRun) return { state: 'replaced' };
+  if (!ids.length) { await W.chat.setChatList('all'); return { state: 'empty' }; }
+  await W.chat.setChatList('custom', ids);
+  return { state: 'ok', count: ids.length };
+}
+async function chatFilter(name, label) {
   const wv = activeWv(); if (!wv) return toast('Add an account first', 'err');
-  const map = { all: 'All', unread: 'Unread', groups: 'Groups', chats: 'Chats', favourites: 'Favourites', business: 'Business', official: 'Official', awaiting: 'Awaiting Reply', needs: 'Needs Reply' };
-  const target = map[name] || name;
-  const js = `(function(){
-    function norm(s){return (s||'').replace(/[0-9]+/g,'').replace(/\\s+/g,' ').trim().toLowerCase();}
-    var t=${JSON.stringify(target.toLowerCase())};
-    var els=document.querySelectorAll('#pane-side button,#pane-side div[role="button"],[role="tablist"] button,button[aria-label]');
-    for(var i=0;i<els.length;i++){var a=norm(els[i].getAttribute('aria-label'));var x=norm(els[i].innerText||els[i].textContent);if(a===t||x===t){els[i].click();return 'ok';}}
-    return 'notfound';
-  })()`;
-  wv.executeJavaScript(js).then(r => toast(r === 'ok' ? 'Chat list filtered: ' + target : `“${target}” filter not available on this account`, r === 'ok' ? 'ok' : 'err')).catch(() => {});
+  const [title, kind] = label ? [label.name, 'labels'] : CHAT_FILTERS[name];
+  const labelId = label ? String(label.id) : null;
+  const r = await wv.executeJavaScript(`(${applyChatFilterInPage})(${JSON.stringify(kind)},${JSON.stringify(labelId)})`)
+    .catch(() => ({ state: 'failed' }));
+  if (r.state === 'replaced') return;
+  if (r.state === 'ok') return toast(kind === 'all' ? 'Showing all chats' : 'Chat list filtered: ' + title, 'ok');
+  if (r.state === 'empty') return toast(`No chats match “${title}”. Showing all chats.`);
+  if (r.state === 'notlinked') return toast('Link this WhatsApp account first', 'err');
+  if (r.state === 'notready') return toast('WhatsApp is still loading. Try again in a few seconds.', 'err');
+  toast(`Could not apply the “${title}” filter. Try again.`, 'err');
 }
 
 // Inject clickable quick-reply chips just above the open chat's compose box (like WA CRM).
@@ -2494,7 +2542,7 @@ RENDER.chatfilters = (b) => {
     listBox.innerHTML = '';
     if (!ls.length) { listBox.append(el('div', { className: 'muted empty-state' }, 'No labels found (Business accounts only).')); return toast('No labels', 'err'); }
     ls.forEach(l => listBox.append(el('div', { className: 'qr-item' }, el('div', { className: 'txt' }, l.name),
-      el('button', { className: 'btn small', onclick: () => chatFilter(l.name) }, 'Filter'))));
+      el('button', { className: 'btn small', onclick: () => chatFilter('label', l) }, 'Filter'))));
     toast(`${ls.length} labels`);
   }
   load();
@@ -3678,6 +3726,7 @@ function optoutSync() {
   const words = c.on ? String(c.words || '').split(',').map(optoutNorm).filter(Boolean) : [];
   const js = `window.__ott_optout=${JSON.stringify(tails)};window.__ott_optwords=${JSON.stringify(words)};`;
   document.querySelectorAll('webview[data-acc]').forEach(w => { if (w.dataset.injected) w.executeJavaScript(js).catch(() => {}); });
+  try { if (window.ott && typeof ott.cloudapi === 'function') ott.cloudapi('optoutsSet', { list: c.list.map(x => x.number), words: String(c.words || '').split(',').map(optoutNorm).filter(Boolean), on: !!c.on }).catch(() => {}); } catch (_) {}
 }
 async function optoutBlock(accId, num, block) {
   const jid = JSON.stringify(digits(String(num)) + '@c.us');

@@ -7,8 +7,22 @@ const config = require('../config.js');
 const brand = require('../brand.js');
 const license = require('./license.js');
 const { createCommentFlow } = require('./commentflow.js');
+const { createCloudApi } = require('./cloudapi.js');
 // net.fetch follows the system proxy, like the licence calls.
 const commentflow = createCommentFlow({ fetch: (u, o) => net.fetch(u, o), safeStorage, filePath: path.join(app.getPath('userData'), 'commentflow.bin'), isPackaged: app.isPackaged });
+const cloudapi = createCloudApi({
+  fetch: (u, o) => net.fetch(u, o), safeStorage, dir: path.join(app.getPath('userData'), 'cloudapi'),
+  getLicence: () => ({ key: license.loadKey(app), deviceId: license.deviceId() }), server: config.LICENSE_SERVER,
+  isPackaged: app.isPackaged, graphUrl: process.env.CLOUDAPI_GRAPH_URL, isOnline: () => net.isOnline(),
+  emit: (e) => { if (win && !win.isDestroyed()) win.webContents.send('cloudapi:event', e); },
+  pickFile: async ({ kind } = {}) => {
+    const filters = kind === 'image' ? [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png'] }]
+      : kind === 'video' ? [{ name: 'Videos', extensions: ['mp4', '3gp'] }]
+        : [{ name: 'PDF', extensions: ['pdf'] }];
+    const result = await dialog.showOpenDialog(win, { properties: ['openFile'], filters });
+    return result.canceled || !result.filePaths[0] ? null : { path: result.filePaths[0] };
+  },
+});
 
 let win;
 
@@ -89,6 +103,7 @@ function createWindow() {
 
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.removeMenu();
+  cloudapi.start();
 }
 
 // ---- IPC: license ----
@@ -105,6 +120,7 @@ ipcMain.handle('commentflow:test', () => commentflow.test());
 ipcMain.handle('commentflow:page', (_e, page) => commentflow.page(page || {}));
 ipcMain.handle('commentflow:optouts', (_e, phones) => commentflow.sendOptouts(phones));
 ipcMain.handle('commentflow:disconnect', () => commentflow.disconnect());
+ipcMain.handle('cloudapi:call', (_e, method, args) => cloudapi.call(method, args));
 ipcMain.handle('app:openExternal', (_e, url) => {
   if (/^https?:\/\//i.test(String(url))) shell.openExternal(url);
 });
@@ -505,3 +521,4 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => cloudapi.stop());
