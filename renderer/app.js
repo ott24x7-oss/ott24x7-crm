@@ -4481,6 +4481,9 @@ function schedUnsent(typed, handled) {
   for (const n of handled) { const d = digits(n); skip.set(d, (skip.get(d) || 0) + 1); }
   return typed.filter((n) => { const d = digits(n), c = skip.get(d) || 0; if (c) skip.set(d, c - 1); return !c; });
 }
+// Ready-made gaps between two messages: [label, min seconds, max seconds, max per hour that fits the gap].
+const SCHED_GAPS = [['20 min', 1200, 1500, 3], ['30 min', 1800, 2400, 2], ['45 min', 2700, 3600, 2], ['1 hour', 3600, 4500, 1]];
+const SCHED_LONG_GAP = 60;   // seconds; from here on the wait is saved in the job, so closing the app cannot cut it short
 let _schedRedraw = null;   // set by the open Schedule panel; redraws only its list
 function schedRedraw() { try { if (_schedRedraw) _schedRedraw(); refreshRailBadges(); } catch (_) {} }
 // Night pause: no sends from 22:00 to 08:00 local time when job.night is on.
@@ -4505,9 +4508,20 @@ async function runSchedule(job) {
   if (_schedRunning.has(job.id)) return;
   _schedRunning.add(job.id);
   try {
-    if (!(await isConnectedOn(job.accId))) { schedPatch(job.id, { status: 'failed', note: 'account not linked' }); toast(`Scheduled broadcast failed: ${job.accName} not linked`, 'err'); schedRedraw(); return; }
+    if (!(await isConnectedOn(job.accId))) {
+      const j = store.get('ott_schedule', []).find(x => x.id === job.id);
+      if (!j || j.status !== 'sending') return;   // paused or cancelled meanwhile
+      if (j.idx || j.prevSent) {
+        // Part-way through: WhatsApp may still be loading after an app start, so try again instead of giving up.
+        const note = 'WhatsApp not connected — trying again every 2 minutes';
+        if (j.note !== note) toast(`Schedule is waiting: ${j.accName || 'account'} is not connected`, 'err');
+        schedPatch(j.id, { status: 'pending', when: new Date(Date.now() + 120000).toISOString(), firstWhen: j.firstWhen || j.when, note });
+        schedRedraw(); return;
+      }
+      schedPatch(job.id, { status: 'failed', note: 'account not linked' }); toast(`Scheduled broadcast failed: ${job.accName} not linked`, 'err'); schedRedraw(); return;
+    }
     // Remember the original clock time once, so hourly shifts of `when` do not move the next-day start.
-    { const j0 = store.get('ott_schedule', []).find(x => x.id === job.id); if (j0 && !j0.firstWhen) schedPatch(j0.id, { firstWhen: j0.when }); }
+    { const j0 = store.get('ott_schedule', []).find(x => x.id === job.id); if (j0) schedPatch(j0.id, { firstWhen: j0.firstWhen || j0.when, note: '' }); }
     schedRedraw();
     for (;;) {
       const j = store.get('ott_schedule', []).find(x => x.id === job.id);
@@ -4558,8 +4572,15 @@ async function runSchedule(job) {
         try { new Notification(BRAND.name + ' · Schedule paused', { body: `${streak} messages failed in a row on ${cur.accName || 'this account'}. Check WhatsApp, then press Resume.` }); } catch (_) {}
         break;
       }
+      const gap = cur.delayMin + Math.random() * Math.max(0, cur.delayMax - cur.delayMin);
+      if (idx + 1 < cur.numbers.length && gap >= SCHED_LONG_GAP) {
+        // Also moved when paused meanwhile, so Resume keeps the gap too.
+        const next = new Date(Date.now() + gap * 1000);
+        schedPatch(cur.id, { when: next.toISOString(), ...(cur.status === 'sending' ? { status: 'pending', note: 'next message at ' + next.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) } : {}) });
+        break;
+      }
       schedRedraw();
-      if (idx + 1 < cur.numbers.length) await sleep((cur.delayMin + Math.random() * Math.max(0, cur.delayMax - cur.delayMin)) * 1000);
+      if (idx + 1 < cur.numbers.length) await sleep(gap * 1000);
     }
   } finally { _schedRunning.delete(job.id); schedRedraw(); }
 }
@@ -4682,10 +4703,14 @@ RENDER.schedule = (b) => {
   const numbers = el('textarea', { placeholder: 'One number per line', style: { minHeight: '120px', fontFamily: 'JetBrains Mono, monospace' } });
   const msg = el('textarea', { placeholder: 'Message · {a|b} spin, signature auto-appended' });
   const when = el('input', { type: 'datetime-local' });
-  const dMin = el('input', { type: 'number', value: '4', min: '1' }); const dMax = el('input', { type: 'number', value: '9', min: '1' });
-  // Safe defaults for a WhatsApp account: 2 per hour, 35 per day. 0 turns a limit off.
+  const dMin = el('input', { type: 'number', min: '1', oninput: () => markGap() }); const dMax = el('input', { type: 'number', min: '1', oninput: () => markGap() });
+  // Safe defaults for a WhatsApp account: a 20-minute gap, 35 per day. 0 turns a limit off.
   const limit = el('input', { type: 'number', value: '35', min: '0', placeholder: '0 = no limit' });
-  const hourly = el('input', { type: 'number', value: '2', min: '0', placeholder: '0 = no limit' });
+  const hourly = el('input', { type: 'number', min: '0', placeholder: '0 = no limit' });
+  const gapBtns = SCHED_GAPS.map((g) => el('button', { type: 'button', className: 'btn small ghost', onclick: () => pickGap(g) }, g[0]));
+  const markGap = () => SCHED_GAPS.forEach((g, i) => { const on = +dMin.value === g[1] && +dMax.value === g[2]; gapBtns[i].className = 'btn small ' + (on ? 'primary' : 'ghost'); gapBtns[i].ariaPressed = String(on); });
+  const pickGap = (g) => { dMin.value = String(g[1]); dMax.value = String(g[2]); hourly.value = String(g[3]); markGap(); };
+  pickGap(SCHED_GAPS[0]);
   const stopAfter = el('input', { type: 'number', value: '3', min: '0', placeholder: '0 = off' });
   const night = chk(true);
   // Opt-out line added under the message, so people know how to stop it (STOP is handled by the STOP Opt-out tool).
@@ -4706,7 +4731,7 @@ RENDER.schedule = (b) => {
   const cancelEdit = el('button', { className: 'btn ghost', style: { display: 'none' }, onclick: () => resetForm() }, 'Cancel edit');
   const saveBtn = el('button', { className: 'btn primary', onclick: () => save() }, 'Schedule broadcast');
   const resetForm = () => {
-    editId = null; numbers.value = msg.value = when.value = ''; dMin.value = '4'; dMax.value = '9'; limit.value = '35'; hourly.value = '2'; stopAfter.value = '3'; night.checked = true; optOn.checked = true; optTxt.value = OPT_DEF; optTxt.disabled = false;
+    editId = null; numbers.value = msg.value = when.value = ''; pickGap(SCHED_GAPS[0]); limit.value = '35'; stopAfter.value = '3'; night.checked = true; optOn.checked = true; optTxt.value = OPT_DEF; optTxt.disabled = false;
     saveBtn.textContent = 'Schedule broadcast'; cancelEdit.style.display = 'none'; title.style.display = 'none';
   };
   const startEdit = (j) => {
@@ -4715,7 +4740,7 @@ RENDER.schedule = (b) => {
     editId = j.id; editIdx = j.idx || 0; editWhen = localInput(j.when);
     numbers.value = j.numbers.slice(j.idx || 0).join('\n');   // only the numbers not sent yet
     msg.value = j.message; when.value = editWhen;
-    stopAfter.value = String(j.stopAfter || 0); dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night;
+    stopAfter.value = String(j.stopAfter || 0); dMin.value = String(j.delayMin); dMax.value = String(j.delayMax); limit.value = String(j.dailyLimit || 0); hourly.value = String(j.hourlyLimit || 0); night.checked = !!j.night; markGap();
     optOn.checked = !!j.optNote; optTxt.value = j.optNote || OPT_DEF; optTxt.disabled = !optOn.checked;
     title.textContent = (j.idx ? `Editing — ${j.idx} already sent, ${j.numbers.length - j.idx} left` : 'Editing scheduled broadcast');
     title.style.display = ''; saveBtn.textContent = 'Save changes'; cancelEdit.style.display = '';
@@ -4761,6 +4786,7 @@ RENDER.schedule = (b) => {
       const today = j.dayKey === schedDayKey(Date.now()) ? (j.dayCount || 0) : 0;
       const bits = [`${total} recipients`, j.status];
       if (done) bits.push(`${done}/${total} done${j.ok != null ? ` · ${j.ok} sent` : ''}`); else if (j.ok != null) bits.push(`${j.ok} sent`);
+      if (j.delayMin >= SCHED_LONG_GAP) bits.push(`gap ${Math.round(j.delayMin / 60)}–${Math.round(j.delayMax / 60)} min`);
       if (j.hourlyLimit > 0) bits.push(`max ${j.hourlyLimit}/hour`);
       if (j.night) bits.push('no sends 10 PM–8 AM');
       if (j.stopAfter > 0) bits.push(`auto-pause after ${j.stopAfter} fails`);
@@ -4790,9 +4816,12 @@ RENDER.schedule = (b) => {
   b.append(el('div', { className: 'fp-note' }, 'Schedules a broadcast on THIS account. Fires only while the app stays open. Pause any time. Hourly and daily limits spread the sends out to keep the account safe.'),
     title,
     lbl('Numbers', numbers), el('div', { className: 'row' }, importBtn(numbers)), lbl('Message', msg),
-    el('div', { className: 'row' }, lbl('Send at', when), lbl('Delay min', dMin), lbl('Delay max', dMax)),
+    el('div', { className: 'row' }, lbl('Send at', when)),
+    el('div', { className: 'muted', style: { fontSize: '12px' } }, 'Gap between two messages — tap one, the rest is set for you'),
+    el('div', { className: 'row', role: 'group', ariaLabel: 'Gap between two messages' }, ...gapBtns),
+    el('div', { className: 'row' }, lbl('Gap min (seconds)', dMin), lbl('Gap max (seconds)', dMax)),
     el('div', { className: 'row' }, lbl('Max per hour', hourly), lbl('Max per day', limit), lbl('Pause after fails in a row', stopAfter)),
-    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: 2 per hour, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. If messages keep failing (3 in a row by default), the schedule pauses itself so you can check. 0 = off.'),
+    el('div', { className: 'muted', style: { fontSize: '11.5px', marginTop: '-4px' } }, 'Safe for the account: a gap of 20 minutes or more, 30–40 per day. When a limit is hit, the rest waits for the next hour or the next day. If messages keep failing (3 in a row by default), the schedule pauses itself so you can check. 0 = off.'),
     chkRow(night, 'Pause at night (10 PM – 8 AM) — the rest continues in the morning'),
     chkRow(optOn, 'Add an opt-out line at the end of the message'),
     optTxt,

@@ -21,7 +21,7 @@ function world(job) {
   };
   const ctx = vm.createContext({ console, RENDER: {}, el, activeId: 'a', accounts: [{ id: 'a', name: 'A' }], pendingChatAction: null, BRAND: { name: 'X' }, FEATURES: [],
     store: { get: (k, d) => structuredClone(data[k] ?? d), set: (k, v) => { data[k] = structuredClone(v); } },
-    digits: (s) => String(s).replace(/\D/g, ''), toast: (m) => w.toasts.push(m), refreshRailBadges() {}, optoutHas: () => false, isConnectedOn: async () => true,
+    digits: (s) => String(s).replace(/\D/g, ''), toast: (m) => w.toasts.push(m), refreshRailBadges() {}, optoutHas: () => false, isConnectedOn: async () => w.linked !== false,
     sleep: () => (w.pause ? new Promise((r) => { w.wake = r; }) : Promise.resolve()),
     sendTextOn: async (_a, n) => { if (w.gate) await w.gate; w.sent.push(n); return { ok: true }; },
     chk: (v) => ({ checked: v }), lbl: (_t, n) => n, chkRow: (n) => n, importBtn: () => ({}), emptyState: () => ({}), confirmModal: async () => true });
@@ -100,4 +100,66 @@ test('nothing is saved when everyone left in the form already got the message', 
   w.click('Save changes');
   assert.match(w.toasts.at(-1), /already got the message/);
   assert.deepEqual(w.job(), before);
+});
+
+const mins = (iso) => (new Date(iso).getTime() - Date.now()) / 60000;
+
+test('a long gap is saved in the job, so restarting the app does not send early', async () => {
+  const w = world({ numbers: ['911', '912'], when: past(), delayMin: 1200, delayMax: 1500 });
+  await w.run();
+  assert.deepEqual(w.sent, ['911']);
+  assert.equal(w.job().status, 'pending', 'not left as "sending", which a restart would pick up at once');
+  assert.ok(mins(w.job().when) > 19.9 && mins(w.job().when) <= 25, w.job().when);
+  assert.match(w.job().note, /next message at/);
+  await w.run();
+  assert.deepEqual(w.sent, ['911', '912']);
+  assert.equal(w.job().status, 'sent');
+});
+
+test('pausing while a message goes out keeps the pause and the long gap', async () => {
+  const w = world({ numbers: LIST, when: past(), delayMin: 1200, delayMax: 1500 });
+  let open; w.gate = new Promise((r) => { open = r; });
+  const run = w.run(); await tick();
+  w.click('Pause'); open(); await run;
+  assert.equal(w.job().status, 'paused');
+  w.click('Resume');
+  assert.equal(w.job().status, 'pending');
+  assert.ok(mins(w.job().when) > 19.9);
+  assert.deepEqual(w.sent, ['911']);
+});
+
+test('limits still apply with a long gap', async () => {
+  const w = world({ numbers: LIST, when: past(), delayMin: 1200, delayMax: 1500, dailyLimit: 2 });
+  await w.run(); await w.run(); await w.run();
+  assert.deepEqual(w.sent, ['911', '912']);
+  assert.match(w.job().note, /daily limit 2/);
+});
+
+test('a part-sent schedule waits for WhatsApp instead of failing; a new one still fails', async () => {
+  const w = world({ numbers: LIST, idx: 2, when: past() });
+  w.linked = false; await w.run(); await w.run();
+  assert.equal(w.job().status, 'pending');
+  assert.ok(mins(w.job().when) > 1.9 && mins(w.job().when) <= 2);
+  assert.equal(w.toasts.length, 1, 'says it once, not every 2 minutes');
+  w.linked = true; await w.run();
+  assert.deepEqual(w.sent, LIST.slice(2));
+  const n = world({ numbers: LIST, when: past() });
+  n.linked = false; await n.run();
+  assert.equal(n.job().status, 'failed');
+});
+
+test('gap buttons fill in the times, start at 20 minutes and never go below it', async () => {
+  const w = world({ numbers: LIST, when: past(), delayMin: 30, delayMax: 60, hourlyLimit: 4 });
+  const on = () => w.buttons.filter((b) => b.ariaPressed === 'true').map((b) => b.kids[0]);
+  assert.deepEqual(on(), ['20 min']);
+  w.click('Edit');
+  assert.deepEqual(on(), [], 'an old gap is shown as it is');
+  for (const [label, hourly] of [['30 min', 2], ['45 min', 2], ['1 hour', 1], ['20 min', 3]]) {
+    w.click('Edit'); w.click(label); assert.deepEqual(on(), [label]);
+    w.click('Save changes');
+    assert.ok(w.job().delayMin >= 1200 && w.job().delayMax > w.job().delayMin);
+    assert.equal(w.job().hourlyLimit, hourly);
+  }
+  assert.deepEqual([w.job().delayMin, w.job().delayMax], [1200, 1500]);
+  assert.deepEqual(w.job().numbers, LIST);
 });
