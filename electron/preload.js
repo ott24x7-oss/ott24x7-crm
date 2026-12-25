@@ -19,6 +19,8 @@ contextBridge.exposeInMainWorld('ott', {
   commentflowPage: (page) => ipcRenderer.invoke('commentflow:page', page),
   commentflowSendOptouts: (phones) => ipcRenderer.invoke('commentflow:optouts', phones),
   commentflowDisconnect: () => ipcRenderer.invoke('commentflow:disconnect'),
+  cloudapi: (method, args) => ipcRenderer.invoke('cloudapi:call', method, args),
+  onCloudapi: (cb) => ipcRenderer.on('cloudapi:event', (e, d) => cb(d)),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   // whatsapp engine
   getEngine: () => ipcRenderer.invoke('wa:getEngine'),
