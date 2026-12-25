@@ -31,6 +31,20 @@ test('never connected means no directory, timer, fetch or write; prototype names
   assert.deepEqual(fs.readdirSync(f.dir), []); assert.equal(hits, 0); c.stop();
 });
 
+test('read methods do not emit changed events', async t => {
+  const f = fixture(); t.after(f.cleanup);
+  const store = createCloudStore(f.dir, storage);
+  store.saveAccount({ token: 'secret', phoneNumberId: '123456', wabaId: '234567', id: 'saved' });
+  const events = [];
+  const c = createCloudApi({ fetch: async () => json(200, {}), safeStorage: storage, dir: f.dir,
+    server: 'https://relay.test', getLicence: () => ({ key: 'license-key', deviceId: 'device-id' }), emit: event => events.push(event) });
+  for (const method of ['templates', 'optins', 'rates', 'broadcasts', 'chats', 'chat', 'broadcast']) {
+    await c.call(method, method === 'chat' ? { id: 'unknown' } : { id: 'unknown' });
+  }
+  assert.deepEqual(events.filter(event => event.type === 'changed'), []);
+  c.stop();
+});
+
 test('connect verifies the number, keeps tokens encrypted, and failed replacement preserves old account', async t => {
   const f = fixture(); t.after(f.cleanup); let failRelay = false, listCalls = 0;
   const fetch = fetchScript(async (url, opts) => {

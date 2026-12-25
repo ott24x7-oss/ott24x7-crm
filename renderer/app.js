@@ -77,6 +77,7 @@ const FEATURES = [
   { id: 'leads', name: 'Lead Manager', icon: IC.lead, impl: true },
   { id: 'invoice', name: 'Invoice', icon: IC.invoice, impl: true },
   { id: 'broadcast', name: 'Broadcast', icon: IC.broadcast, impl: true },
+  { id: 'cloudapi', name: 'Cloud API', icon: IC.chats, impl: true },
   { id: 'gbroadcast', name: 'Group Broadcast', icon: IC.group, impl: true },
   { id: 'autoreply', name: 'Autoreply BOT', icon: IC.bot, impl: true },
   { id: 'guard', name: 'Group Guard', icon: IC.shield, impl: true },
@@ -105,7 +106,7 @@ const FEATURES = [
 // Sidebar grouping (owner's review): the four jobs a shop owner actually does.
 // Anything not listed here falls into Tools, so a new feature can never go missing.
 const RAIL_GROUPS = [
-  ['sell', 'Sell', ['broadcast', 'gbroadcast', 'autopost', 'status']],
+  ['sell', 'Sell', ['broadcast', 'gbroadcast', 'autopost', 'status', 'cloudapi']],
   ['reply', 'Reply', ['autoreply', 'quick', 'schedule', 'reminder']],
   ['manage', 'Manage', ['leads', 'deals', 'invoice', 'notes']],
 ];
@@ -943,9 +944,9 @@ let openFeatureId = null;
 let _fpPrevFocus = null;
 // Features that do not touch WhatsApp at all. Backup in particular must work on a fresh
 // machine, before any account has been connected — that is exactly when you restore.
-const NO_ACCOUNT_NEEDED = new Set(['backup', 'home']);
+const NO_ACCOUNT_NEEDED = new Set(['backup', 'home', 'cloudapi']);
 // Big jobs get a large workspace instead of the side drawer.
-const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice']);
+const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice', 'cloudapi']);
 
 function openFeature(f) {
   if (!NO_ACCOUNT_NEEDED.has(f.id) && !activeWv()) return toast('Add a WhatsApp account first', 'err');
@@ -954,7 +955,7 @@ function openFeature(f) {
   openFeatureId = f.id;
   document.querySelectorAll('.rail-item').forEach(x => x.classList.toggle('active', x.dataset.fid === f.id));
   $('#fpTitle').textContent = f.name;
-  const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' ? '' : accLabel(activeId);
+  const accEl = $('#fpAcc'); if (accEl) accEl.textContent = f.id === 'backup' || f.id === 'cloudapi' ? '' : accLabel(activeId);
   const body = $('#fpBody');
   // A panel whose job is still running keeps its exact screen (log, progress, Stop): it is
   // parked when another panel opens and put back when you return, instead of re-rendered.
@@ -3678,6 +3679,7 @@ function optoutSync() {
   const words = c.on ? String(c.words || '').split(',').map(optoutNorm).filter(Boolean) : [];
   const js = `window.__ott_optout=${JSON.stringify(tails)};window.__ott_optwords=${JSON.stringify(words)};`;
   document.querySelectorAll('webview[data-acc]').forEach(w => { if (w.dataset.injected) w.executeJavaScript(js).catch(() => {}); });
+  try { if (window.ott && typeof ott.cloudapi === 'function') ott.cloudapi('optoutsSet', { list: c.list.map(x => x.number), words: String(c.words || '').split(',').map(optoutNorm).filter(Boolean), on: !!c.on }).catch(() => {}); } catch (_) {}
 }
 async function optoutBlock(accId, num, block) {
   const jid = JSON.stringify(digits(String(num)) + '@c.us');

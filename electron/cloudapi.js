@@ -243,7 +243,7 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
   const ownLock = () => lock.acquire();
   const refreshLock = () => lock.refresh();
   const changing = new Set(['connect', 'subscribe', 'health', 'disconnect', 'templatesRefresh', 'templateCreate', 'optinAdd', 'optinRemove',
-     'ratesSet', 'mediaPick', 'broadcastCreate', 'broadcastPause', 'broadcastResume', 'broadcastCancel', 'markRead', 'reply']);
+     'ratesSet', 'broadcastCreate', 'broadcastPause', 'broadcastResume', 'broadcastCancel', 'markRead', 'reply']);
   function blocked(method) {
     if (!changing.has(method) || !connected()) return null;
     const held = lockHeld ? refreshLock() : ownLock();
@@ -1208,11 +1208,12 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
     const s = state(), id = String(args.id || '');
     const number = id.startsWith('u:') ? s.contacts?.[id]?.number : id;
     const userId = id.startsWith('u:') ? id.slice(2) : s.contacts?.[number]?.userId;
+    const hadUnread = !!(s.unread[id] || (number && s.unread[number]) || (userId && s.unread['u:' + userId]));
     delete s.unread[id];
     if (number) delete s.unread[number];
     if (userId) delete s.unread['u:' + userId];
     save(s);
-    ping('chats');
+    if (hadUnread) ping('chats');
     return { ok: true };
   }
   const repliesInFlight = new Map();
@@ -1316,9 +1317,10 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
         return safeResult('moved');
       }
       lastUiCall = now(); const out = await methods[method](args && typeof args === 'object' ? args : {});
-      if (method !== 'status' && method !== 'broadcast' && method !== 'chat') {
+      if (out?.ok && ['connect', 'subscribe', 'health', 'disconnect', 'templatesRefresh', 'templateCreate', 'optinAdd', 'optinRemove',
+        'optoutsSet', 'ratesSet', 'broadcastCreate', 'broadcastPause', 'broadcastResume', 'broadcastCancel', 'reply'].includes(method)) {
         const what = method.startsWith('broadcast') ? 'broadcast'
-          : ['chats', 'markRead', 'reply'].includes(method) ? 'chats'
+          : ['chats', 'reply'].includes(method) ? 'chats'
             : ['templatesRefresh', 'templateCreate'].includes(method) ? 'templates' : 'status';
         ping(what);
       }
