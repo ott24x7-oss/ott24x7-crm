@@ -22,7 +22,7 @@
     timeout: 'Meta did not answer in time.', uncertain: 'The result is unknown. Check its status before trying again.',
     user: 'You paused this broadcast.', required: 'This is required.',
     server: 'The server could not complete this request.', unauthorized: 'The server could not verify this device.',
-    relay_unavailable: 'The WA-CRM server is unavailable.', meta_error: 'Meta could not complete this request.',
+    relay_unavailable: 'WhatsApp Cloud API is not switched on for WA-CRM yet. Please try again later.', meta_error: 'Meta could not complete this request.',
     template_not_found: 'Refresh templates and choose an available template.', template_not_sendable: 'This template cannot be sent.',
     validation: 'Check the template fields.', not_found: 'This item could not be found.', changed: 'The audience changed. Review the new estimate.',
     queued_run: 'Waiting for another broadcast to finish.', disconnected: 'This number was disconnected.',
@@ -87,7 +87,7 @@
     token: 'Access token', expiry: 'Token expiry', number_status: 'Phone number', quality: 'Quality rating',
     messaging_limit: 'Messaging limit', platform: 'Platform', subscribed: 'Account subscription' };
   const healthAdvice = {
-    relay: 'Check your internet connection, then run the check again.',
+    relay: 'Check your internet connection and run the check again. If it still fails, Cloud API may not be switched on for WA-CRM yet.',
     webhook: 'Paste the callback URL and verify token in Meta, then press Verify and save there.',
     last_event: 'Send any message to your number from another phone.',
     app_secret: 'The app secret does not match. Copy it again from App settings > Basic.',
