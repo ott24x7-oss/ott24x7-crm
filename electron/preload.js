@@ -13,6 +13,12 @@ contextBridge.exposeInMainWorld('ott', {
   licenseActivate: (key) => ipcRenderer.invoke('license:activate', key),
   licenseValidate: (key) => ipcRenderer.invoke('license:validate', key),
   licenseTrial: () => ipcRenderer.invoke('license:trial'),
+  commentflowStatus: () => ipcRenderer.invoke('commentflow:status'),
+  commentflowConnect: (key) => ipcRenderer.invoke('commentflow:connect', key),
+  commentflowTest: () => ipcRenderer.invoke('commentflow:test'),
+  commentflowPage: (page) => ipcRenderer.invoke('commentflow:page', page),
+  commentflowSendOptouts: (phones) => ipcRenderer.invoke('commentflow:optouts', phones),
+  commentflowDisconnect: () => ipcRenderer.invoke('commentflow:disconnect'),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   // whatsapp engine
   getEngine: () => ipcRenderer.invoke('wa:getEngine'),

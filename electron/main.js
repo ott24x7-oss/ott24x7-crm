@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, shell, dialog, net } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, dialog, net, safeStorage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
@@ -6,6 +6,9 @@ const { Worker } = require('node:worker_threads');
 const config = require('../config.js');
 const brand = require('../brand.js');
 const license = require('./license.js');
+const { createCommentFlow } = require('./commentflow.js');
+// net.fetch follows the system proxy, like the licence calls.
+const commentflow = createCommentFlow({ fetch: (u, o) => net.fetch(u, o), safeStorage, filePath: path.join(app.getPath('userData'), 'commentflow.bin'), isPackaged: app.isPackaged });
 
 let win;
 
@@ -96,6 +99,12 @@ ipcMain.handle('license:clear', () => { license.clearKey(app); return true; });
 ipcMain.handle('license:activate', (_e, key) => license.activate(key));
 ipcMain.handle('license:validate', (_e, key) => license.validate(key));
 ipcMain.handle('license:trial', () => license.trial());
+ipcMain.handle('commentflow:status', () => commentflow.status());
+ipcMain.handle('commentflow:connect', (_e, key) => commentflow.connect(key));
+ipcMain.handle('commentflow:test', () => commentflow.test());
+ipcMain.handle('commentflow:page', (_e, page) => commentflow.page(page || {}));
+ipcMain.handle('commentflow:optouts', (_e, phones) => commentflow.sendOptouts(phones));
+ipcMain.handle('commentflow:disconnect', () => commentflow.disconnect());
 ipcMain.handle('app:openExternal', (_e, url) => {
   if (/^https?:\/\//i.test(String(url))) shell.openExternal(url);
 });

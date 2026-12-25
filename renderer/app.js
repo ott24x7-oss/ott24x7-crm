@@ -18,7 +18,7 @@ const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_quick', 'ott_offers', 'ott
   'ott_invoice_cfg', 'ott_invoices', 'ott_invoice_items',
   'ott_reminders', 'ott_schedule', 'ott_memberadd', 'ott_sig', 'ott_notes', 'ott_books', 'ott_deals', 'ott_deal_cfg',
   'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs', 'ott_optout',
-  'ott_voice_on', 'ott_voice_lang', 'ott_voice_heard'];
+  'ott_voice_on', 'ott_voice_lang', 'ott_voice_heard', 'ott_cf_state'];
 const store = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set: (k, v) => {
@@ -579,6 +579,7 @@ async function enterApp() {
   try { applyTheme(store.get('ott_theme', 'midnight'), false); } catch (e) {}
   updateTrialBanner();
   await restorePersisted();
+  initCommentFlow();
   paintSoundBtn();
   await loadStatusDoc();
   engineSrc = await ott.getEngine();
@@ -1345,9 +1346,10 @@ RENDER.broadcast = (b) => {
       } }, 'Load chat list'), el('div', { className: 'fp-note' }, 'Everyone you have a one-to-one chat with, newest first. Groups are left out.'), el('div', { id: 'tgtlist' }));
     } else if (mode.value === 'audience') {
       fillAudiences();
-      const pick = () => { const a = curAudience(); setList(a ? a.items : [], '', true); };
+      const autoNote = el('div', { className: 'fp-note' }, 'This list updates by itself from CommentFlow.');
+      const pick = () => { const a = curAudience(); autoNote.hidden = !a || a.id !== CF_AUD_ID; setList(a ? a.items : [], '', true); };
       audSel.onchange = pick;
-      targetBox.append(audSel, el('div', { className: 'row', style: { marginTop: '8px' } },
+      targetBox.append(audSel, autoNote, el('div', { className: 'row', style: { marginTop: '8px' } },
         el('button', { className: 'btn small ghost', onclick: () => { const a = curAudience(); if (a) useAsNumbers(a.items); } }, 'Edit as numbers'),
         el('button', { className: 'btn small ghost danger', onclick: async () => {
           const a = curAudience(); if (!a) return;
@@ -3631,7 +3633,7 @@ async function processInvoiceCommand(cmd) {
 function saveLead(it) {
   const num = digits(it.number || ''); if (!num) return;
   const leads = store.get('ott_leads', []);
-  if (leads.some(L => L.number === num)) { toast((it.name || num) + ' is already a lead'); return; }
+  if (leads.some(L => L.number && L.number === num)) { toast((it.name || num) + ' is already a lead'); return; }
   leads.unshift({ id: 'L' + Date.now() + Math.random().toString(36).slice(2, 6), number: num, name: it.name || num, type: 'new', status: 'contacted', notes: '', source: 'chat', createdTs: Date.now(), accId: activeId, seqId: null, seqStep: 0, seqActive: false, seqNextTs: 0, logs: [] });
   store.set('ott_leads', leads); toast('Lead saved: ' + (it.name || num));
   if (openFeatureId === 'leads') refreshPanel('leads');
@@ -3648,16 +3650,17 @@ const optoutCfg = () => Object.assign({}, OPTOUT_DEF, store.get(OPTOUT_KEY, {}))
 const optoutTail = (n) => digits(String(n || '')).slice(-10);
 const optoutNorm = (t) => String(t || '').toLowerCase().replace(/[\s.!?,;:'"*_~-]+/g, ' ').trim();
 function optoutHas(n) { const t = optoutTail(n); if (t.length < 7) return false; return optoutCfg().list.some(x => optoutTail(x.number) === t); }
-function optoutAdd(number, word, accId, name) {
+function optoutAdd(number, word, accId, name, options = {}) {
   const c = optoutCfg(); const t = optoutTail(number); if (t.length < 7 || c.list.some(x => optoutTail(x.number) === t)) return false;
   c.list.push({ number: digits(String(number)), name: name || '', word: word || 'manual', acc: accId || '', ts: Date.now() });
-  store.set(OPTOUT_KEY, c); optoutSync(); return true;
+  store.set(OPTOUT_KEY, c); optoutSync(); if (!options.silent) cfLocalOptoutChanged(number); return true;
 }
 function optoutRemove(number) {
   const c = optoutCfg(); const t = optoutTail(number); const n = c.list.length;
   const gone = c.list.filter(x => optoutTail(x.number) === t);
   c.list = c.list.filter(x => optoutTail(x.number) !== t); store.set(OPTOUT_KEY, c); optoutSync();
   gone.forEach(x => { if (x.blocked) optoutBlock(x.blocked, x.number, false); });   // undo our own auto-block
+  if (gone.length) cfLocalOptoutChanged(number, gone[0].word || '');
   return c.list.length < n;
 }
 // Every send path to a person checks this, so an opted-out number never gets anything this app
@@ -3716,12 +3719,113 @@ function markRepliedLeads(nums) {
   for (const L of leads) if (L.seqActive && set.has(L.number)) { const seq = seqs.find(s => s.id === L.seqId); if (!seq || seq.stopOnReply !== false) { L.seqActive = false; L.logs = [{ ts: Date.now(), text: 'Follow-up stopped (lead replied)', ok: true }, ...(L.logs || [])].slice(0, 30); ch = true; } }
   if (ch) { store.set('ott_leads', leads); if (openFeatureId === 'leads') refreshPanel('leads'); }
 }
-function updateLead(id, patch) { const leads = store.get('ott_leads', []); const L = leads.find(x => x.id === id); if (L) { Object.assign(L, patch); store.set('ott_leads', leads); } }
-function deleteLead(id) { store.set('ott_leads', store.get('ott_leads', []).filter(x => x.id !== id)); }
+// ---- CommentFlow leads ----
+// The rules live in commentflow.js; the key stays in the main process. Syncing only ever stores
+// leads, it never sends a message or starts a follow-up.
+const CF_STATE_KEY = 'ott_cf_state', CF_AUD_ID = 'cf_leads', CF_EVERY = 15 * 60000;
+const cfState = () => Object.assign({ connectionId: '', lastSyncAt: 0, lastCount: 0, lastError: '', deleted: [], sentOptouts: [], userClearedOptouts: [] }, CommentFlow.freshSync, store.get(CF_STATE_KEY, {}));
+const cfPatch = (p) => store.set(CF_STATE_KEY, { ...cfState(), ...p });
+let cfTimer = 0, cfBackoff = 0, cfEngine = null, cfConnected = false, cfOptoutBusy = false;
+const cfView = { card: null, list: null };
+const cfPaint = (withList) => { try { cfView.card && cfView.card(); if (withList && cfView.list) cfView.list(); } catch (_) {} };
+// create: only when the user presses Sync now or connects, so a deleted audience stays deleted.
+function rebuildCfAudience(create) {
+  const aud = audList(); let a = aud.find(x => x.id === CF_AUD_ID);
+  if (!a) { if (!create) return; a = { id: CF_AUD_ID, name: 'CommentFlow leads', created: Date.now(), lastSentAt: 0, lastSent: 0 }; aud.push(a); }
+  a.items = CommentFlow.audienceItems(store.get('ott_leads', []), optoutCfg().list);
+  store.set(AUD_KEY, aud);
+}
+function cfLocalOptoutChanged(number, removedWord) {
+  const t = optoutTail(number), s = cfState(), same = (x) => optoutTail(x) === t;
+  if (removedWord === undefined) s.userClearedOptouts = s.userClearedOptouts.filter(x => !same(x));
+  else {
+    // Removed here on purpose (or the customer replied START): CommentFlow still lists the old
+    // STOP, so remember not to import it again.
+    const known = removedWord === 'CommentFlow' || s.sentOptouts.some(same) || store.get('ott_leads', []).some(L => L.cf && L.cf.optedOut && same(L.number));
+    if (known && !s.userClearedOptouts.some(same)) s.userClearedOptouts.push(digits(String(number)));
+    s.sentOptouts = s.sentOptouts.filter(x => !same(x));
+  }
+  store.set(CF_STATE_KEY, s); rebuildCfAudience();
+  flushCfOptouts().catch(() => {});
+}
+async function flushCfOptouts() {
+  if (!cfConnected || cfOptoutBusy) return; cfOptoutBusy = true;
+  try {
+    while (cfConnected) {
+      const batch = CommentFlow.optoutsToSend(store.get('ott_leads', []), optoutCfg().list, cfState()).slice(0, 100);
+      if (!batch.length) break;
+      const id = cfState().connectionId, r = await ott.commentflowSendOptouts(batch);
+      if (!r || !r.ok || cfState().connectionId !== id) break;   // tried again on the next sync
+      cfPatch({ sentOptouts: [...new Set([...cfState().sentOptouts, ...batch])] });
+    }
+  } finally { cfOptoutBusy = false; }
+}
+function cfImportOptouts(rows) {
+  const s = cfState(); let cleared = s.userClearedOptouts;
+  for (const x of rows) {
+    const t = optoutTail(x.phone); if (t.length < 10) continue;
+    if (!x.optedOut) cleared = cleared.filter(n => optoutTail(n) !== t);
+    else if (!cleared.some(n => optoutTail(n) === t)) optoutAdd(x.phone, 'CommentFlow', '', x.name, { silent: true });
+  }
+  if (cleared.length !== s.userClearedOptouts.length) cfPatch({ userClearedOptouts: cleared });
+  rebuildCfAudience();
+}
+const CF_ERRORS = {
+  bad_format: 'That does not look like a CommentFlow key. It starts with cfw_live_.',
+  no_secure_storage: 'This PC cannot store the key safely, so it was not saved.',
+  key_unreadable: 'The saved key could not be read. Paste a new key from CommentFlow.',
+  not_connected: 'Connect CommentFlow to sync leads.',
+  unauthorized: 'This key is wrong or was turned off. Paste a new key from CommentFlow.',
+  not_eligible: 'Your CommentFlow plan does not include WA-CRM sync.',
+  not_available: 'CommentFlow sync is switched off right now. Try again later.',
+  rate_limited: 'CommentFlow is busy. Sync will try again shortly.',
+  offline: 'Could not reach CommentFlow. Check your internet; sync will try again.',
+  timeout: 'CommentFlow took too long to reply. Sync will try again.',
+  server: 'CommentFlow is having a problem. Sync will try again.',
+  bad_response: 'CommentFlow sent a reply this app could not read. Sync will try again.',
+};
+const cfError = (code) => CF_ERRORS[code] || 'Sync could not finish. Try Sync now.';
+function getCommentFlowEngine() {
+  return cfEngine || (cfEngine = CommentFlow.createSyncEngine({
+    status: () => ott.commentflowStatus(), page: (p) => ott.commentflowPage(p),
+    getState: cfState, setState: (s) => store.set(CF_STATE_KEY, s),
+    getLeads: () => store.get('ott_leads', []), setLeads: (l) => store.set('ott_leads', l),
+    wait: sleep, afterPage: cfImportOptouts, flush: flushCfOptouts,
+  }));
+}
+// One timer for everything, so retries and the regular sync can never pile up.
+function cfSchedule(ms) { clearTimeout(cfTimer); cfTimer = setTimeout(() => runCommentFlowSync(), ms); }
+async function runCommentFlowSync(force = false) {
+  const engine = getCommentFlowEngine(); if (engine.busy) return { ok: false, code: 'busy' };
+  clearTimeout(cfTimer);
+  const running = engine.run(force); cfPaint(false);
+  let r; try { r = await running; } catch (_) { r = { ok: false, code: 'failed' }; }
+  if (r.code === 'cancelled') return r;   // whoever cancelled it decides what happens next
+  rebuildCfAudience();
+  if (r.ok) { cfBackoff = 0; cfSchedule(CF_EVERY); }
+  else if (['not_connected', 'key_unreadable'].includes(r.code)) cfConnected = false;
+  else if (!['unauthorized', 'not_eligible'].includes(r.code)) {   // those two need the user
+    cfBackoff = r.code === 'not_available' ? 60 : Math.min(60, cfBackoff ? cfBackoff * 2 : 1);
+    cfSchedule(Math.max(cfBackoff * 60000, Number(r.retryAfterMs) || 0));
+  }
+  cfPaint(true); return r;
+}
+async function initCommentFlow() {
+  try { const st = await ott.commentflowStatus(); cfConnected = !!(st && st.connected); } catch (_) { cfConnected = false; }
+  if (cfConnected) cfSchedule(30000);
+}
+function updateLead(id, patch) { const leads = store.get('ott_leads', []); const L = leads.find(x => x.id === id); if (L) { Object.assign(L, patch); store.set('ott_leads', leads); if (L.cf) rebuildCfAudience(); } }
+function deleteLead(id) {
+  const leads = store.get('ott_leads', []), L = leads.find(x => x.id === id);
+  store.set('ott_leads', leads.filter(x => x.id !== id));
+  // Remember it, or the next full sync would bring the lead straight back.
+  if (L && L.cf) { cfPatch({ deleted: [...new Set([...cfState().deleted, ...CommentFlow.cfIds(L)])] }); rebuildCfAudience(); }
+}
 const stepDelayMs = (s) => (s.delayValue || 0) * ({ minutes: 60000, hours: 3600000, days: 86400000 }[s.delayUnit] || 86400000);
 function startSequence(leadId, seqId) {
   const seq = store.get('ott_lead_seqs', []).find(s => s.id === seqId); if (!seq || !seq.steps.length) return;
   const leads = store.get('ott_leads', []); const L = leads.find(x => x.id === leadId); if (!L) return;
+  if (!digits(L.number || '')) return toast('Add a phone number before starting a follow-up.', 'err');
   L.seqId = seqId; L.seqStep = 0; L.seqActive = true; L.seqNextTs = Date.now() + stepDelayMs(seq.steps[0]); L.status = 'followup';
   L.logs = [{ ts: Date.now(), text: 'Follow-up "' + seq.name + '" started', ok: true }, ...(L.logs || [])].slice(0, 30);
   store.set('ott_leads', leads); toast('Follow-up started');
@@ -3730,6 +3834,7 @@ function leadFollowupTick() {
   const leads = store.get('ott_leads', []); const seqs = store.get('ott_lead_seqs', []); const now = Date.now(); let ch = false;
   for (const L of leads) {
     if (!L.seqActive || !L.seqId) continue;
+    if (!digits(L.number || '')) { L.seqActive = false; L.logs = [{ ts: now, text: 'Follow-up stopped — no phone number', ok: false }, ...(L.logs || [])].slice(0, 30); ch = true; continue; }
     const seq = seqs.find(s => s.id === L.seqId); if (!seq || !seq.steps.length) { L.seqActive = false; ch = true; continue; }
     if (optoutHas(L.number)) { L.seqActive = false; L.logs = [{ ts: now, text: 'Follow-up stopped — customer opted out (STOP)', ok: false }, ...(L.logs || [])].slice(0, 30); ch = true; continue; }
     if (L.seqNextTs && L.seqNextTs <= now) {
@@ -3743,6 +3848,7 @@ function leadFollowupTick() {
   if (ch) { store.set('ott_leads', leads); if (openFeatureId === 'leads') refreshPanel('leads'); }
 }
 async function sendFollowup(L, step) {
+  if (!digits(L.number || '')) return;
   if (optoutHas(L.number)) {
     const leads = store.get('ott_leads', []); const LL = leads.find(x => x.id === L.id);
     if (LL) { LL.seqActive = false; LL.logs = [{ ts: Date.now(), text: 'Follow-up stopped — customer opted out (STOP)', ok: false }, ...(LL.logs || [])].slice(0, 30); store.set('ott_leads', leads); }
@@ -3797,7 +3903,7 @@ RENDER.leads = (b) => {
       const q = (search.value || '').toLowerCase(), f = filter.value, tf = typeF.value;
       const leads = store.get('ott_leads', []).filter(L =>
         (f === 'all' || L.status === f) && (tf === 'all' || (L.type || 'new') === tf) &&
-        (!q || (L.name || '').toLowerCase().includes(q) || L.number.includes(q)));
+        (!q || (L.name || '').toLowerCase().includes(q) || String(L.number || '').includes(q)));
       if (!leads.length) {
         if (store.get('ott_leads', []).length) list.append(el('div', { className: 'muted empty-state' }, 'No leads match these filters.'));
         else list.append(emptyState('No leads yet', 'Open any chat in WhatsApp and click “＋ Lead” — the customer lands here with follow-up reminders.',
@@ -3814,8 +3920,66 @@ RENDER.leads = (b) => {
     const viewSeg = el('div', { className: 'fp-seg lead-view', role: 'group', 'aria-label': 'Leads view' });
     const paintSeg = () => { viewSeg.innerHTML = ''; [['list', 'List'], ['board', 'Board']].forEach(([v, n]) => viewSeg.append(el('button', { type: 'button', className: viewMode === v ? 'active' : '', 'aria-pressed': viewMode === v ? 'true' : 'false', onclick: () => { viewMode = v; store.set('ott_ui_leads_view', v); paintSeg(); draw(); } }, n))); };
     paintSeg();
-    boxc.append(el('div', { className: 'row lead-tools' }, lbl('Type', typeF), lbl('Status', filter), lbl('Search', search), viewSeg), list);
+    boxc.append(commentFlowCard(), el('div', { className: 'row lead-tools' }, lbl('Type', typeF), lbl('Status', filter), lbl('Search', search), viewSeg), list);
     draw();
+
+    function commentFlowCard() {
+      const card = el('section', { className: 'card', 'aria-label': 'CommentFlow leads', style: { padding: '10px 14px', marginBottom: '10px' } });
+      let notice = '', working = '', paintId = 0, keyInput = null;
+      const btn = (text, kind, onclick) => el('button', { type: 'button', className: 'btn small ' + kind, disabled: !!working, onclick }, text);
+      const act = async (label, fn) => { working = label; notice = ''; await paint(true); try { await fn(); } catch (_) { notice = cfError(); } working = ''; await paint(true); };
+      const connect = () => {
+        const key = keyInput.value; keyInput.value = '';
+        return act('Connecting…', async () => {
+          const r = await ott.commentflowConnect(key);
+          if (!r || !r.ok) { notice = cfError(r && r.code); return; }
+          getCommentFlowEngine().cancel(); cfConnected = true; cfBackoff = 0;
+          cfPatch({ ...CommentFlow.freshSync, connectionId: r.connectionId, sentOptouts: [], lastError: '' });
+          rebuildCfAudience(true); runCommentFlowSync(true);
+        });
+      };
+      const syncNow = () => act('Syncing…', async () => { rebuildCfAudience(true); await runCommentFlowSync(); });
+      const testKey = () => act('Testing…', async () => {
+        const r = await ott.commentflowTest(); notice = r && r.ok ? 'Connection is working.' : cfError(r && r.code);
+        if (r && r.ok && cfState().lastError) runCommentFlowSync();
+      });
+      const disconnect = async () => {
+        if (!(await confirmModal('Disconnect CommentFlow?', 'The key is removed from this computer and syncing stops. You choose what happens to the leads next.', 'Disconnect'))) return;
+        getCommentFlowEngine().cancel(); clearTimeout(cfTimer); cfConnected = false;
+        await ott.commentflowDisconnect();
+        cfPatch({ ...CommentFlow.freshSync, connectionId: '', sentOptouts: [], lastSyncAt: 0, lastCount: 0, lastError: '' });
+        notice = ''; paint(true);
+        const plain = (L) => L.cf && L.source === 'commentflow' && !CommentFlow.hasWork(L), n = store.get('ott_leads', []).filter(plain).length;
+        if (n && await confirmModal('Remove synced leads too?', `${n} CommentFlow lead(s) you have not worked on can be removed. Leads with notes, follow-ups or your own changes always stay. Press Cancel to keep everything.`, 'Remove')) {
+          const leads = store.get('ott_leads', []), kept = leads.filter(L => !plain(L));
+          store.set('ott_leads', kept); toast(`Removed ${leads.length - kept.length} CommentFlow lead(s)`);
+        }
+        rebuildCfAudience();
+        const a = audList().find(x => x.id === CF_AUD_ID); if (a && !a.items.length) store.set(AUD_KEY, audList().filter(x => x.id !== CF_AUD_ID));
+        draw();
+      };
+      // Repainted by background syncs too, so it must not wipe a key that is being pasted.
+      async function paint(own) {
+        const id = ++paintId, st = await ott.commentflowStatus().catch(() => null);
+        if (id !== paintId) return;
+        if (own !== true && keyInput && keyInput.isConnected && (keyInput.value || document.activeElement === keyInput)) return;
+        const s = cfState(), on = !!(st && st.connected), code = on ? s.lastError : (st && st.code), busy = working || (on && getCommentFlowEngine().busy ? 'Syncing…' : '');
+        const askKey = !on || code === 'unauthorized';
+        const info = busy || (on ? `${s.lastCount} lead(s)${s.lastSyncAt ? ' · synced ' + new Date(s.lastSyncAt).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''}` : 'Bring in the leads from your Instagram automations.');
+        const form = el('form', { className: 'row', style: { alignItems: 'center', gap: '7px', margin: 0 }, onsubmit: (e) => { e.preventDefault(); if (!working && keyInput.value.trim()) connect(); } });
+        keyInput = null;
+        if (askKey) { keyInput = el('input', { type: 'password', autocomplete: 'off', spellcheck: false, placeholder: 'Paste your CommentFlow key', 'aria-label': 'CommentFlow key', disabled: !!working, style: { width: '230px' } }); form.append(keyInput, el('button', { type: 'submit', className: 'btn small primary', disabled: !!working }, 'Connect')); }
+        if (on && !askKey) form.append(el('button', { type: 'button', className: 'btn small primary', disabled: !!busy, onclick: syncNow }, 'Sync now'), btn('Test', 'ghost', testKey));
+        if (on) form.append(btn('Disconnect', 'ghost', disconnect));
+        const text = notice || (code ? cfError(code) : '');
+        card.replaceChildren(el('div', { className: 'row', style: { alignItems: 'center', justifyContent: 'space-between', gap: '10px' } },
+          el('div', { role: 'status' }, el('b', {}, 'CommentFlow'), el('div', { className: 'muted', style: { fontSize: '12px' } }, info)), form),
+          ...(text ? [el('div', { className: 'muted', role: 'status', style: { fontSize: '12px', marginTop: '6px' } }, text)] : []));
+      }
+      cfView.card = () => { if (card.isConnected) paint(); else if (cfView.list && !list.isConnected) cfView.card = cfView.list = null; };
+      cfView.list = () => { if (list.isConnected && !list.contains(document.activeElement)) draw(); };
+      paint(true); return card;
+    }
   }
 
   function leadBars(title, pairs, total) {
@@ -3880,7 +4044,7 @@ RENDER.leads = (b) => {
         const st = el('select', { 'aria-label': 'Status of ' + (L.name || L.number) }); LEAD_STATUSES.forEach(([sv, sn]) => st.append(el('option', { value: sv }, sn))); st.value = L.status;
         st.onchange = () => { updateLead(L.id, { status: st.value }); refresh(); };
         const card = el('article', { className: 'lb-card', draggable: true },
-          el('b', {}, L.name || L.number), el('span', { className: 'lb-num' }, L.number),
+          el('b', {}, L.name || L.number || 'No phone'), L.cf?.id ? el('span', { className: 'muted', style: { fontSize: '10px' } }, 'CommentFlow') : null, L.cf?.gone ? el('span', { className: 'muted', style: { fontSize: '10px' } }, 'Removed in CommentFlow') : null, el('span', { className: 'lb-num' }, L.number || 'No phone'),
           el('div', { className: 'lb-meta' }, typeTag(L.type || 'new'), L.seqActive && L.seqNextTs ? el('span', { className: 'lb-next' }, 'Next ' + new Date(L.seqNextTs).toLocaleDateString([], { day: 'numeric', month: 'short' })) : null),
           st);
         card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/lead', L.id); e.dataTransfer.effectAllowed = 'move'; card.classList.add('drag'); });
@@ -3903,14 +4067,14 @@ RENDER.leads = (b) => {
     const next = L.seqActive && L.seqNextTs ? '  · next ' + new Date(L.seqNextTs).toLocaleString() : '';
     return el('div', { className: 'card', style: { padding: '12px 14px', marginBottom: '8px' } },
       el('div', { style: { display: 'flex', justifyContent: 'space-between', gap: '8px', alignItems: 'center' } },
-        el('div', {}, el('b', {}, L.name || L.number), el('div', { className: 'muted', style: { fontSize: '12px' } }, L.number + (L.seqActive ? '  · follow-up active' + next : ''))),
+        el('div', {}, el('b', {}, L.name || L.number || 'No phone'), L.cf?.id ? el('span', { className: 'muted', style: { fontSize: '10px', marginLeft: '6px' } }, 'CommentFlow') : null, L.cf?.gone ? el('span', { className: 'muted', style: { fontSize: '10px', marginLeft: '6px' } }, 'Removed in CommentFlow') : null, el('div', { className: 'muted', style: { fontSize: '12px' } }, (L.number || 'No phone') + (L.seqActive ? '  · follow-up active' + next : ''))),
         el('div', { style: { display: 'flex', gap: '6px' } }, typeTag(L.type || 'new'), statusTag(L.status))),
       L.notes ? el('div', { className: 'muted', style: { fontSize: '12px', marginTop: '6px' } }, '📝 ' + L.notes) : null,
       el('div', { className: 'row', style: { marginTop: '8px' } }, lbl('Type', typeSel), lbl('Status', statusSel)),
       el('div', { className: 'row', style: { marginTop: '6px' } },
-        el('button', { className: 'btn small', onclick: async () => { const m = await promptModal('Message ' + (L.name || L.number), 'Type a message'); if (m) { const r = await sendToJidOn(L.accId || activeId, digits(L.number) + '@c.us', m); toast(r.ok ? 'Sent' : 'Failed', r.ok ? 'ok' : 'err'); } } }, 'Message'),
+        el('button', { className: 'btn small', disabled: !L.number, title: L.number ? '' : 'This lead has no phone number yet', onclick: async () => { const m = await promptModal('Message ' + (L.name || L.number), 'Type a message'); if (m) { const r = await sendToJidOn(L.accId || activeId, digits(L.number) + '@c.us', m); toast(r.ok ? 'Sent' : 'Failed', r.ok ? 'ok' : 'err'); } } }, 'Message'),
         seqSel,
-        el('button', { className: 'btn small', onclick: () => { if (!seqSel.value) return toast('Pick a sequence', 'err'); startSequence(L.id, seqSel.value); refresh(); } }, 'Start follow-up'),
+        el('button', { className: 'btn small', disabled: !L.number, title: L.number ? '' : 'This lead has no phone number yet', onclick: () => { if (!seqSel.value) return toast('Pick a sequence', 'err'); startSequence(L.id, seqSel.value); refresh(); } }, 'Start follow-up'),
         L.seqActive ? el('button', { className: 'btn small ghost', onclick: () => { updateLead(L.id, { seqActive: false }); refresh(); } }, 'Stop') : null),
       el('div', { className: 'row', style: { marginTop: '6px' } },
         el('button', { className: 'btn small ghost', onclick: async () => { const n = await promptModal('Note for ' + (L.name || L.number), 'Add a note', L.notes || ''); if (n != null) { updateLead(L.id, { notes: n }); refresh(); } } }, 'Note'),
@@ -6254,6 +6418,8 @@ RENDER.backup = (b) => {
       }
       store.set(dk, mode === 'replace' ? incoming[dk] : bkMerge(dk, incoming[dk]));
     }
+    // The restored leads may be older than the last sync, so fetch everything once more.
+    cfPatch(CommentFlow.freshSync); rebuildCfAudience(); if (cfConnected) cfSchedule(5000);
     msg.textContent = 'Restored.';
     toast('Backup restored');
     refreshPanel('backup');
