@@ -4409,9 +4409,11 @@ function hourInTz(tz) {
 }
 let _autopostBusy = false;
 async function autopostTick() {
-  if (_autopostBusy) return;
   const cfg = store.get('ott_offers', null);
-  if (!cfg || !cfg.on || !(cfg.offers || []).length || !(cfg.targets || []).length) return;
+  const ready = !!(cfg && cfg.on && (cfg.offers || []).length && (cfg.targets || []).length);
+  try { if (ott.keepAwake) ott.keepAwake(ready).catch(() => {}); } catch (_) {}   // a sleeping Mac posts nothing
+  if (_autopostBusy) return;
+  if (!ready) return;
   const h = hourInTz(cfg.timezone);
   if (h < (cfg.startHour ?? 9) || h >= (cfg.endHour ?? 22)) return;
   const interval = (cfg.intervalMin || 60) * 60000;
@@ -4447,9 +4449,11 @@ async function postOffer(manual) {
       }
       await sleep(1500);
     }
-    cfg.lastPostTs = Date.now(); cfg.nextIndex = (idx + 1) % cfg.offers.length;
-    cfg.logs = [{ ts: Date.now(), text: (offer.text || offer.filename || 'offer').slice(0, 40), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...(cfg.logs || [])].slice(0, 60);
-    store.set('ott_offers', cfg);
+    // Re-read: the user may have switched auto-post off or edited offers while this was sending.
+    const fresh = store.get('ott_offers', null) || cfg;
+    fresh.lastPostTs = Date.now(); fresh.nextIndex = (idx + 1) % Math.max(1, (fresh.offers || []).length);
+    fresh.logs = [{ ts: Date.now(), text: (offer.text || offer.filename || 'offer').slice(0, 40), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...(fresh.logs || [])].slice(0, 60);
+    store.set('ott_offers', fresh);
     if (openFeatureId === 'autopost') refreshPanel('autopost');
     if (stopNote) toast(stopNote, 'err'); else if (manual) toast(`Posted to ${ok}/${cfg.targets.length} groups`);
   } finally { _autopostBusy = false; }

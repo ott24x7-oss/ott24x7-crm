@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('ott', {
   cloudapi: (method, args) => ipcRenderer.invoke('cloudapi:call', method, args),
   onCloudapi: (cb) => ipcRenderer.on('cloudapi:event', (e, d) => cb(d)),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
+  keepAwake: (on) => ipcRenderer.invoke('app:keepAwake', on),
   // whatsapp engine
   getEngine: () => ipcRenderer.invoke('wa:getEngine'),
   // app
