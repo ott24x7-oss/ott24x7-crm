@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, shell, dialog, net, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, dialog, net, safeStorage, powerSaveBlocker } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
@@ -8,6 +8,7 @@ const brand = require('../brand.js');
 const license = require('./license.js');
 const { createCommentFlow } = require('./commentflow.js');
 const { createCloudApi } = require('./cloudapi.js');
+const mac = require('./mac.js');
 // net.fetch follows the system proxy, like the licence calls.
 const commentflow = createCommentFlow({ fetch: (u, o) => net.fetch(u, o), safeStorage, filePath: path.join(app.getPath('userData'), 'commentflow.bin'), isPackaged: app.isPackaged });
 const cloudapi = createCloudApi({
@@ -25,6 +26,7 @@ const cloudapi = createCloudApi({
 });
 
 let win;
+let quitting = false;
 
 // Extract phone-number-like tokens (7–15 digits) from arbitrary text.
 function extractNumbers(text) {
@@ -103,6 +105,7 @@ function createWindow() {
 
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.removeMenu();
+  if (process.platform === 'darwin') mac.hideOnClose(win, () => quitting);
   cloudapi.start();
 }
 
@@ -121,6 +124,8 @@ ipcMain.handle('commentflow:page', (_e, page) => commentflow.page(page || {}));
 ipcMain.handle('commentflow:optouts', (_e, phones) => commentflow.sendOptouts(phones));
 ipcMain.handle('commentflow:disconnect', () => commentflow.disconnect());
 ipcMain.handle('cloudapi:call', (_e, method, args) => cloudapi.call(method, args));
+const keepAwake = mac.createKeepAwake(powerSaveBlocker);
+ipcMain.handle('app:keepAwake', (_e, on) => process.platform === 'darwin' && keepAwake(!!on));
 ipcMain.handle('app:openExternal', (_e, url) => {
   if (/^https?:\/\//i.test(String(url))) shell.openExternal(url);
 });
@@ -372,9 +377,10 @@ function newer(a, b) {
 async function checkManualUpdate() {
   const r = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } });
   if (!r.ok) throw new Error('releases feed ' + r.status);
-  const latest = String((await r.json()).tag_name || '').replace(/^v/, '');
+  const release = await r.json();
+  const latest = String(release.tag_name || '').replace(/^v/, '');
   manualUpdateVersion = latest;
-  if (latest && newer(latest, app.getVersion())) {
+  if (latest && newer(latest, app.getVersion()) && mac.hasAsset(release, manualAssetName(latest))) {
     win?.webContents.send('update:available', { version: latest, manual: true, url: RELEASES_PAGE });
   } else {
     win?.webContents.send('update:none');
@@ -517,8 +523,8 @@ app.whenReady().then(() => {
   guardWebContents();
   createWindow();
   initAutoUpdate();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => { if (!win || win.isDestroyed()) createWindow(); else win.show(); });
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => cloudapi.stop());
+app.on('before-quit', () => { quitting = true; cloudapi.stop(); });
