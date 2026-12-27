@@ -681,6 +681,72 @@ function closeAccount(id) {
   });
 }
 
+const sendConsoleErrors = Object.create(null);
+const sendInFlight = Object.create(null);
+function sendErrorBufferActive(id, now) { return (sendInFlight[id] || 0) > 0 || (sendConsoleErrors[id] && sendConsoleErrors[id].until >= now); }
+function sendErrorScrub(text) {
+  let s = String(text || '');
+  s = s.replace(/\b(?:true|false)_[A-Za-z0-9_@.:-]+/g, '[message id]').replace(/3EB0[A-Fa-f0-9]+/g, '[message id]');
+  s = s.replace(/[A-Za-z0-9._+-]+@(?:c\.us|g\.us|lid|s\.whatsapp\.net|newsletter)\b/gi, '[WhatsApp id]');
+  s = s.replace(/https?:\/\/[^\s?#]+\?[^\s#]*/gi, (x) => x.slice(0, x.indexOf('?')) + '?[query]');
+  s = s.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[email]');
+  s = s.replace(/data:[^\s"']+/gi, '[data URL]');
+  s = s.replace(/\b2\.\d{4}\.\d{10,}\b|\d(?:[ +()-]*\d){5,}/g, (x) => x.startsWith('2.') ? x : '[number]');
+  s = s.replace(/(['"])(?:(?!\1)[^\n]){41,}?\1/g, '[quoted text]');
+  s = s.replace(/[A-Za-z0-9+/]{80,}={0,2}/g, '[base64]');
+  return s.slice(0, 600);
+}
+function sendConsoleCapture(id, e) {
+  try {
+    const now = Date.now();
+    if (!sendErrorBufferActive(id, now) || !e || !(e.level === 3 || (e.level === 2 && /error/i.test(e.message)))) return;
+    const b = sendConsoleErrors[id] || (sendConsoleErrors[id] = { entries: [], until: 0 });
+    b.until = Math.max(b.until, now + 3000);
+    b.entries.push({ ts: now, message: sendErrorScrub(e.message), line: Number(e.line) || 0, sourceId: sendErrorScrub(e.sourceId) });
+    if (b.entries.length > 30) b.entries.splice(0, b.entries.length - 30);
+  } catch (_) {}
+}
+// No result at all still counts as sent: calling it a failure would make retries send twice.
+function sendResultSnippet() {
+  return `const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK'){const clean=x=>String(x).replace(/[^A-Za-z0-9_ .-]/g,'').slice(0,60);const extra=r&&r.sendMsgResult;const bits=[extra&&typeof extra.failureErrorName==='string'?clean(extra.failureErrorName):'',extra&&typeof extra.failureReason==='string'?clean(extra.failureReason):''].filter(Boolean);return{ok:false,err:clean(s)+(bits.length?' ('+bits.join(', ')+')':'')}};`;
+}
+function sendAttachmentKind(data, filename) {
+  if (!data) return 'none';
+  const s = String(data).slice(0, 120).toLowerCase() + ' ' + String(filename || '').toLowerCase();
+  if (/image\//.test(s) || /\.(png|jpe?g|gif|webp|bmp)\b/.test(s)) return 'image';
+  if (/video\//.test(s) || /\.(mp4|mov|webm|mkv|3gp)\b/.test(s)) return 'video';
+  return 'document';
+}
+async function sendErrorReport(accId, feature, log) {
+  let waVersion = 'unknown', jsVersion = 'unknown';
+  try {
+    const v = await waExecOnTimed(accId, `({wa:window.Debug&&window.Debug.VERSION,js:window.WPP&&WPP.version})`);
+    if (v && !v.err) { waVersion = v.wa ? String(v.wa) : 'unknown'; jsVersion = v.js ? String(v.js) : 'unknown'; }
+  } catch (_) {}
+  let connected = false; try { connected = await isConnectedOn(accId); } catch (_) {}
+  const b = sendConsoleErrors[accId];
+  const errors = b && b.entries || [];
+  const reasons = Object.entries(log && log.errs || {}).map(([k, n]) => `${sendErrorScrub(k)}: ${Number(n) || 0}`).join(', ') || 'none';
+  const lines = [`App version: ${APP_VERSION || 'unknown'}`, `OS platform: ${navigator.platform || 'unknown'}`, `WhatsApp Web version: ${waVersion}`, `wa-js version: ${jsVersion}`, `Account connected: ${connected ? 'yes' : 'no'}`, `Feature: ${feature}`, `Offer file: ${log && log.kind && log.kind !== 'none' ? 'yes' : 'no'}`, `File kind: ${log && log.kind || 'none'}`, `OK: ${Number(log && log.ok) || 0}`, `Fail: ${Number(log && log.fail) || 0}`, `Reasons: ${reasons}`];
+  if (!errors.length) lines.push('Page errors: No page error was captured');
+  else { lines.push('Page errors:'); errors.forEach((e) => lines.push(`-${Math.max(0, Math.floor((Date.now() - e.ts) / 1000))}s ${sendErrorScrub(e.message)} (${sendErrorScrub(e.sourceId)}:${Number(e.line) || 0})`)); }
+  return lines.join('\n');
+}
+async function copySendErrorReport(accId, feature, log) {
+  try { await navigator.clipboard.writeText(await sendErrorReport(accId, feature, log)); toast('Error report copied. Send it to support.'); } catch (_) { toast('Could not copy error report.', 'err'); }
+}
+async function sendExecTracked(id, expr, run) {
+  if (!/WPP\.chat\.send(?:Text|File)Message/.test(expr)) return run();
+  try {
+    const b = sendConsoleErrors[id] || (sendConsoleErrors[id] = { entries: [], until: 0 });
+    sendInFlight[id] = (sendInFlight[id] || 0) + 1;
+    b.until = Date.now() + 3000;
+    return await run();
+  } finally {
+    sendInFlight[id] = Math.max(0, (sendInFlight[id] || 1) - 1);
+    const b = sendConsoleErrors[id]; if (b) b.until = Date.now() + 3000;
+  }
+}
 function createWebview(acc) {
   if (document.querySelector(`webview[data-acc="${acc.id}"]`)) return;
   const wv = document.createElement('webview');
@@ -691,6 +757,7 @@ function createWebview(acc) {
   wv.setAttribute('useragent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
   // Keep background accounts fully alive so switching to them is instant.
   wv.setAttribute('webpreferences', 'backgroundThrottling=false');
+  wv.addEventListener('console-message', (e) => sendConsoleCapture(acc.id, e));
   wv.addEventListener('dom-ready', async () => {
     applyMsgSound(wv);
     if (wv.dataset.injected) return;
@@ -720,7 +787,7 @@ function switchAccount(id) {
   try { refreshRailBadges(); if (openFeatureId === 'home') refreshPanel('home'); } catch (_) {}
 }
 function activeWv() { return activeId ? document.querySelector(`webview[data-acc="${activeId}"]`) : null; }
-async function waExec(expr) { if (licLocked) throw new Error('licence_locked'); const w = activeWv(); if (!w) throw new Error('No active account'); return w.executeJavaScript(expr); }
+async function waExec(expr) { if (licLocked) throw new Error('licence_locked'); const w = activeWv(); if (!w) throw new Error('No active account'); return sendExecTracked(activeId, expr, () => w.executeJavaScript(expr)); }
 
 // A small input dialog in the app's own modal style — window.prompt does not exist in
 // Electron, and renaming should not need a settings screen.
@@ -1105,7 +1172,7 @@ async function sendText(number, text) {
   if (optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us');
   const body = JSON.stringify(spin(withSignature(text)));
-  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExec(expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 async function isConnected() { try { return await waExec("(async()=>{try{return (await WPP.conn.isAuthenticated())===true}catch(e){return false}})()"); } catch { return false; } }
@@ -1116,7 +1183,7 @@ async function sendMedia(number, dataUrl, caption, filename) {
   const content = JSON.stringify(dataUrl);
   const cap = JSON.stringify(spin(withSignature(caption || '')));
   const fn = JSON.stringify(filename || 'file');
-  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${jid},${content},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${jid},${content},{type:'auto',caption:${cap},filename:${fn},createChat:true});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExec(expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 
@@ -2771,7 +2838,7 @@ RENDER.autopost = (b) => {
   // timer + logs
   const timerEl = el('div', { className: 'fp-note' }, '—');
   const logs = el('div', { className: 'log' });
-  const drawLogs = () => { logs.innerHTML = ''; if (!cfg.logs.length) { line(logs, 'No posts yet.'); return; } cfg.logs.slice(0, 30).forEach(l => { const mostly = l.fail && gbTopReason(l.errs); line(logs, `${new Date(l.ts).toLocaleString()} — ${l.text} (${l.ok} ok${l.fail ? ', ' + l.fail + ' fail' : ''}${mostly ? ' · mostly: ' + mostly : ''})${l.note ? ' · ' + l.note : ''}${l.manual ? ' [manual]' : ''}`, l.ok ? 'ok' : 'bad'); }); };
+  const drawLogs = () => { logs.innerHTML = ''; if (!cfg.logs.length) { line(logs, 'No posts yet.'); return; } const newest = cfg.logs[0]; if (newest.fail) logs.append(el('button', { className: 'btn small ghost', style: { display: 'block', marginBottom: '8px' }, onclick: () => copySendErrorReport(cfg.accId || activeId, 'Auto Offer Post', newest) }, 'Copy error report')); cfg.logs.slice(0, 30).forEach(l => { const mostly = l.fail && gbTopReason(l.errs); line(logs, `${new Date(l.ts).toLocaleString()} — ${l.text} (${l.ok} ok${l.fail ? ', ' + l.fail + ' fail' : ''}${mostly ? ' · mostly: ' + mostly : ''})${l.note ? ' · ' + l.note : ''}${l.manual ? ' [manual]' : ''}`, l.ok ? 'ok' : 'bad'); if (l.failed && l.failed.length) logs.append(el('details', { className: 'gb-log-fail' }, el('summary', {}, `Failure details (${l.failed.length})`), el('div', {}, gbFailureText(l.failed)))); }); };
   function updateTimer() {
     const c = store.get('ott_offers', cfg);
     if (!c.on) return void (timerEl.textContent = 'Auto-post is off.');
@@ -3007,7 +3074,7 @@ async function gbPost(offerId, manual) {
       if (f.mode === 'once' && !manual) { f.on = false; f.status = stopNote ? 'stopped' : 'sent'; f.nextRun = 0; }
       else if (f.mode !== 'once') f.nextRun = f.on ? gbNextRun(f) : 0;
     }
-    fresh.logs = [{ ts: Date.now(), title: o.title || deriveTitle(o.text || '') || o.filename || 'Offer', ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...fresh.logs].slice(0, 80);
+    fresh.logs = [{ ts: Date.now(), title: o.title || deriveTitle(o.text || '') || o.filename || 'Offer', kind: sendAttachmentKind(o.data, o.filename), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...fresh.logs].slice(0, 80);
     gbSave(fresh);
     refreshPanel('gbroadcast');
     toast(stopNote || `${o.title || 'Offer'} posted to ${ok}/${jids.length} groups`, (stopNote || fail) ? 'err' : 'ok');
@@ -3382,6 +3449,7 @@ RENDER.gbroadcast = (b) => {
     [gmin, gmax].forEach((x) => x.onchange = () => { c.gapMin = Math.max(1, +gmin.value || 4); c.gapMax = Math.max(c.gapMin, +gmax.value || 10); gmax.value = String(c.gapMax); save(); });
     const logs = el('div', { className: 'gb-logs' });
     if (!c.logs.length) logs.append(el('div', { className: 'muted', style: { padding: '14px' } }, 'Nothing posted yet.'));
+    if (c.logs[0] && c.logs[0].fail) logs.append(el('button', { className: 'btn small ghost', style: { margin: '8px 0' }, onclick: () => copySendErrorReport(c.accId || activeId, 'Group Broadcast', c.logs[0]) }, 'Copy error report'));
     c.logs.forEach((l) => logs.append(el('div', { className: 'gb-log ' + (l.note ? 'skip' : l.fail ? 'partial' : 'ok') },
       el('span', { className: 'gb-log-ts' }, gbFmt(l.ts)),
       el('span', { className: 'gb-log-title' }, l.title + (l.manual ? ' · manual' : '')),
@@ -4483,12 +4551,12 @@ function applyAutoreply(accId) {
 }
 
 // ================= exec/send on a specific account =================
-async function waExecOn(accId, expr) { if (licLocked) throw new Error('licence_locked'); const w = document.querySelector(`webview[data-acc="${accId}"]`); if (!w) throw new Error('no account'); return w.executeJavaScript(expr); }
+async function waExecOn(accId, expr) { if (licLocked) throw new Error('licence_locked'); const w = document.querySelector(`webview[data-acc="${accId}"]`); if (!w) throw new Error('no account'); return sendExecTracked(accId, expr, () => w.executeJavaScript(expr)); }
 async function sendTextOn(accId, number, text, force) {
   if (licLocked) return { ok: false, locked: true };
   if (!force && optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us'); const body = JSON.stringify(spin(withSignature(text)));
-  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExecOn(accId, expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 async function isConnectedOn(accId) { try { return await waExecOn(accId, "(async()=>{try{return (await WPP.conn.isAuthenticated())===true}catch(e){return false}})()"); } catch { return false; } }
@@ -4588,7 +4656,7 @@ async function postOffer(manual) {
     const fresh = store.get('ott_offers', null) || cfg;
     fresh.lastPostTs = Date.now(); fresh.nextIndex = (idx + 1) % Math.max(1, (fresh.offers || []).length);
     (fresh.offers || []).forEach(x => { delete x.lockResume; });
-    fresh.logs = [{ ts: Date.now(), text: (offer.text || offer.filename || 'offer').slice(0, 40), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...(fresh.logs || [])].slice(0, 60);
+    fresh.logs = [{ ts: Date.now(), text: (offer.text || offer.filename || 'offer').slice(0, 40), kind: sendAttachmentKind(offer.data, offer.filename), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...(fresh.logs || [])].slice(0, 60);
     store.set('ott_offers', fresh);
     if (openFeatureId === 'autopost') refreshPanel('autopost');
     if (stopNote) toast(stopNote, 'err'); else if (manual) toast(`Posted to ${ok}/${cfg.targets.length} groups`);
@@ -4598,13 +4666,13 @@ async function sendToJidOn(accId, jid, text) {
   if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(text || ''));
-  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
+  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
 async function sendMediaToJidOn(accId, jid, dataUrl, caption, filename) {
   if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(caption || '')), fn = JSON.stringify(filename || 'file');
-  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
+  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
 async function waExecOnTimed(accId, expr) {
   let timer;
@@ -6084,13 +6152,13 @@ async function sendToJid(jid, text) {
   if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(withSignature(text)));
-  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
 async function sendMediaToJid(jid, dataUrl, caption, filename) {
   if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(withSignature(caption || ''))), fn = JSON.stringify(filename || 'file');
-  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});${sendResultSnippet()}if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
 function checkList(items, preselect) {
   const all = chk(false);
