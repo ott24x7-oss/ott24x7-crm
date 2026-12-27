@@ -30,6 +30,7 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
   const pendingJournalFlush = new Set();
   let timer = null, lockTimer = null, busy = false, started = false, lastUiCall = 0, lastSend = 0, lastEmit = {}, lockOwner = crypto.randomUUID();
   let optoutsPushed = false, stopped = false, relayMoved = false, lastPullAt = 0, lastError = '', relayInfo = {}, lockHeld = false;
+  let licLocked = false;
   let sessionOptouts = { list: [], words: [], on: false };
   let sharedOptoutSet = new Set();
   let sharedStopNumbers = new Set();
@@ -497,6 +498,7 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
     return false;
   }
   async function sendOne(run, index, mediaId) {
+    if (licLocked) return;
     const person = run.recipients[index];
     if (stopped || !refreshLock()) return;
     if (run.state !== 'running') return;
@@ -586,7 +588,7 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
     run.wake = null;
   }
   async function runBroadcasts() {
-    if (busy || !account() || relayMoved || !ownLock()) return;
+    if (licLocked || busy || !account() || relayMoved || !ownLock()) return;
     const all = [...runs.values()];
     const run = all.find(x => x.state === 'running') || all.find(x => x.state === 'queued_run');
     if (!run) return;
@@ -597,11 +599,12 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
       const mediaId = run.media ? await uploadMedia(run) : '';
       if (run.media && !mediaId) { journalRun(run, 'paused', 'media_unavailable'); return; }
       for (let i = 0; i < run.recipients.length && run.state === 'running' && !stopped; i++) {
+        if (licLocked) break;
         const status = run.rows.get(i)?.status;
         if (status && status !== 'queued') continue;
         const delay = Math.max(0, 100 - (now() - lastSend));
         if (delay) await waitForRun(run, delay);
-        if (stopped || run.state !== 'running') break;
+        if (stopped || licLocked || run.state !== 'running') break;
         lastSend = now();
         await sendOne(run, i, mediaId);
         if (run.state === 'running' && run.rows.get(i)?.status === 'queued'
@@ -620,7 +623,7 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
       const states = [...runs.values()].filter(x => x !== run).map(x => x.state);
       const next = run.state === 'running' || states.includes('running')
         || (!states.includes('paused') && [...states, run.state].includes('queued_run'));
-      if (!stopped && next) {
+      if (!stopped && !licLocked && next) {
         queueMicrotask(() => runBroadcasts().catch(() => {}));
       }
     }
@@ -1310,6 +1313,8 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
   async function call(method, args = {}) {
     try {
       if (typeof method !== 'string' || !Object.hasOwn(methods, method)) return safeResult('bad_method');
+      if (licLocked && ['connect', 'subscribe', 'health', 'disconnect', 'templatesRefresh', 'templateCreate', 'optinAdd', 'optinRemove',
+        'ratesSet', 'broadcastCreate', 'broadcastPause', 'broadcastResume', 'broadcastCancel', 'markRead', 'reply'].includes(method)) return safeResult('licence_locked');
       const lock = blocked(method); if (lock) return lock;
       if (!['status', 'connect', 'optoutsSet'].includes(method) && !account()) return safeResult('not_connected');
       if (relayMoved && ['subscribe', 'health', 'templatesRefresh', 'templateCreate', 'broadcastCreate',
@@ -1346,7 +1351,13 @@ function createCloudApi({ fetch: fetchFn = global.fetch, safeStorage, dir, getLi
       releaseLock();
     } else releaseLock();
   }
-  return { call, start, stop };
+  function setLocked(value) {
+    const wasLocked = licLocked;
+    licLocked = value !== false;
+    if (wasLocked && !licLocked) runBroadcasts().catch(() => {});
+    return licLocked;
+  }
+  return { call, start, stop, setLocked };
 }
 
 module.exports = { createCloudApi, GRAPH, readLimited };

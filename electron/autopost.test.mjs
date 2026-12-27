@@ -8,14 +8,14 @@ import mac from './mac.js';
 
 const src = fs.readFileSync(new URL('../renderer/app.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const cut = (from, to) => { const a = src.indexOf(from), b = src.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return src.slice(a, b); };
-const code = cut('function gbShouldStop', 'function gbLogResult') + cut('function hourInTz', 'async function sendToJidOn(');
+const code = cut('function gbShouldStop', 'function gbLogResult') + cut('function lockSig(parts)', 'let _gbBusy = false;') + cut('function hourInTz', 'async function sendToJidOn(');
 const MIN = 60000;
 
 function world(cfg) {
   const w = { now: Date.parse('2026-12-26T06:00:00Z'), sent: [], awake: [], during: null };
   let db = JSON.stringify({ on: true, accId: 'a', timezone: 'Asia/Kolkata', startHour: 9, endHour: 22, intervalMin: 60, targets: ['g1', 'g2'], offers: [{ text: 'A' }, { text: 'B' }], nextIndex: 0, lastPostTs: w.now, logs: [], ...cfg });
   class FakeDate extends Date { constructor(...a) { if (a.length) super(...a); else super(w.now); } static now() { return w.now; } }
-  const ctx = vm.createContext({ Date: FakeDate, Intl, activeId: 'a', openFeatureId: null, document: { querySelector: () => ({}) },
+  const ctx = vm.createContext({ Date: FakeDate, Intl, licLocked: false, activeId: 'a', openFeatureId: null, document: { querySelector: () => ({}) },
     store: { get: () => JSON.parse(db), set: (_k, v) => { db = JSON.stringify(v); } }, ott: { keepAwake: async (on) => { w.awake.push(on); } },
     gbLoad: () => ({ accId: 'a', groups: {} }), gbTopReason: () => '', jidNumber: (j) => j, toast() {}, refreshPanel() {}, isConnectedOn: async () => true,
     sleep: async () => { if (w.during) w.during(); }, sendToJidOn: async (_a, j, t) => { w.sent.push(j + t); return { ok: true }; } });

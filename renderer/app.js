@@ -11,10 +11,12 @@ const el = (t, p = {}, ...kids) => {
 };
 const svg = (d) => { const s = document.createElement('span'); s.style.display = 'inline-flex'; s.innerHTML = d; return s.firstChild; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let licLocked = true;
+let appEntered = false;
 // Keys mirrored to a durable file in userData so they survive every app update.
 // Everything the user would be upset to lose must be written to the durable file store
 // in userData, not just localStorage — localStorage does not survive a profile reset.
-const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_quick', 'ott_offers', 'ott_leads', 'ott_lead_seqs',
+const PERSIST_KEYS = ['ott_theme', 'ott_lic_ok', 'ott_lic_exp', 'ott_quick', 'ott_offers', 'ott_leads', 'ott_lead_seqs',
   'ott_invoice_cfg', 'ott_invoices', 'ott_invoice_items',
   'ott_reminders', 'ott_schedule', 'ott_memberadd', 'ott_sig', 'ott_notes', 'ott_books', 'ott_deals', 'ott_deal_cfg',
   'ott_msg_sound', 'ott_gb', 'ott_audiences', 'ott_sent_log', 'ott_bcast_jobs', 'ott_optout',
@@ -160,8 +162,11 @@ window.addEventListener('DOMContentLoaded', async () => {
     // for; the next reachable launch re-checks, and a revoked licence still locks then.
     if (r && r.netFail) {
       const okAt = Number(store.get('ott_lic_ok', 0)) || 0;
-      if (okAt && Date.now() - okAt < 7 * 86400000) {
-        trialInfo = { isTrial: saved.startsWith('TRIAL-'), expiresAt: null };
+      const age = Date.now() - okAt;
+      const exp = store.get('ott_lic_exp', '');
+      const expiry = exp ? new Date(exp).getTime() : 0;
+      if (okAt && age >= -86400000 && age < 7 * 86400000 && !(expiry && Date.now() >= expiry)) {
+        trialInfo = { isTrial: saved.startsWith('TRIAL-'), expiresAt: exp || null };
         toast('Working offline — could not reach the licence server', 'err');
         return enterApp();
       }
@@ -265,6 +270,7 @@ async function startTrial() {
   }
   if (r.valid && r.trusted) {
     await ott.licenseSave(r.key);
+    store.set('ott_lic_ok', Date.now()); store.set('ott_lic_exp', r.expiresAt || '');
     trialInfo = { isTrial: true, expiresAt: r.expiresAt || null };
     m.className = 'msg ok'; m.textContent = 'Free trial started!';
     setTimeout(enterApp, 350);
@@ -321,15 +327,42 @@ function updateTrialBanner() {
 }
 
 // Re-validate the license periodically; lock the app if it was suspended/revoked.
-async function recheckLicense() {
-  const key = await ott.licenseLoad(); if (!key) return;
+let lastLicenseServerCheck = 0;
+async function recheckLicense(force = false) {
+  const now = Date.now();
+  const exp = store.get('ott_lic_exp', '');
+  const expiry = exp ? new Date(exp).getTime() : 0;
+  const knownExpired = !!expiry && Number.isFinite(expiry) && now >= expiry;
+  if (!force && now - lastLicenseServerCheck < (knownExpired && !licLocked ? 60000 : 300000)) return;
+  let key = null;
+  try { key = await ott.licenseLoad(); } catch (_) { key = null; }
+  if (!key) {
+    const okAt = Number(store.get('ott_lic_ok', 0)) || 0;
+    const age = now - okAt;
+    if (knownExpired) lockApp('expired');
+    else if (!okAt || age < -86400000 || age >= 7 * 86400000) lockApp('offline');
+    return;
+  }
+  lastLicenseServerCheck = Date.now();
   const r = await safe(() => ott.licenseValidate(key));
-  // netFail is "we could not ask", not "the answer was no". call() returns valid:false on a
-  // network failure so the gate stays shut on a fresh launch — but here that same shape was
-  // locking a running app out mid-session on any blip, which is the app appearing to
-  // deactivate itself. A verdict has to come from the server to revoke access.
-  if (r && r.netFail) return;
-  if (r && r.valid && r.trusted) { store.set('ott_lic_ok', Date.now()); store.set('ott_lic_exp', r.expiresAt || ''); }
+  let currentKey = null;
+  try { currentKey = await ott.licenseLoad(); } catch (_) {}
+  if (currentKey !== key) return;
+  if (r && r.valid && r.trusted) {
+    store.set('ott_lic_ok', Date.now()); store.set('ott_lic_exp', r.expiresAt || '');
+    trialInfo = { isTrial: key.startsWith('TRIAL-'), expiresAt: r.expiresAt || null };
+    if (licLocked) enterApp();
+    return;
+  }
+  if (r && r.netFail) {
+    const exp = store.get('ott_lic_exp', '');
+    const expiry = exp ? new Date(exp).getTime() : 0;
+    const expired = !!expiry && Number.isFinite(expiry) && Date.now() >= expiry;
+    const okAt = Number(store.get('ott_lic_ok', 0)) || 0;
+    const age = Date.now() - okAt;
+    if (expired || !okAt || age < -86400000 || age >= 7 * 86400000) lockApp(expired ? 'expired' : 'offline');
+    return;
+  }
   if (r && (r.valid === false || r.trusted === false)) lockApp(r.reason);
 }
 // The Licensed pill answers the question it always begged: licensed until when?
@@ -359,18 +392,21 @@ async function showLicenceInfo() {
         el('button', { className: 'btn small primary', onclick: done }, 'Close'),
         el('button', { className: 'btn small ghost', onclick: async (e) => {
           e.target.textContent = 'Checking…';
-          await recheckLicense();
+          await recheckLicense(true);
           done(); showLicenceInfo();
         } }, 'Re-check now'))));
   document.body.append(scrim);
 }
 
 function lockApp(reason) {
+  licLocked = true;
+  try { ott.setLicenseLock(true); } catch (_) {}
+  document.querySelectorAll('#waStage webview').forEach((w) => { try { w.executeJavaScript('window.__ott_lic_locked=true').catch(() => {}); } catch (_) {} });
   $('#app').classList.add('hidden'); $('#gate').classList.remove('hidden');
   $('#trialBanner')?.classList.add('hidden');
   const m = $('#gateMsg'); m.className = 'msg err';
-  if (trialInfo.isTrial && (reason === 'expired' || reason === 'trial_expired')) {
-    m.textContent = 'Your 7-day free trial has ended — buy a license to keep using ' + BRAND.name + '.';
+  if (reason === 'expired' || reason === 'trial_expired') {
+    m.textContent = 'Your plan or trial has ended. Messages and schedules are stopped. Your data is safe. Buy or enter a new licence to continue.';
   } else {
     m.textContent = 'License ' + String(reason || 'invalid').replace(/_/g, ' ') + ' — contact your provider.';
   }
@@ -566,7 +602,7 @@ async function activate() {
       + 'Your licence key is fine.';
     return;
   }
-  if (r.valid && r.trusted) { await ott.licenseSave(key); m.className = 'msg ok'; m.textContent = 'Activated!'; setTimeout(enterApp, 350); }
+  if (r.valid && r.trusted) { await ott.licenseSave(key); store.set('ott_lic_ok', Date.now()); store.set('ott_lic_exp', r.expiresAt || ''); trialInfo = { isTrial: false, expiresAt: r.expiresAt || null }; m.className = 'msg ok'; m.textContent = 'Activated!'; setTimeout(enterApp, 350); }
   else { m.className = 'msg err'; m.textContent = 'Activation failed: ' + (r.reason || 'invalid'); }
 }
 
@@ -576,7 +612,15 @@ let activeId = null;
 const partOf = (id) => `persist:wa-${id}`;
 
 async function enterApp() {
+  licLocked = false;
+  try { ott.setLicenseLock(false); } catch (_) {}
+  document.querySelectorAll('#waStage webview').forEach((w) => { try { w.executeJavaScript('window.__ott_lic_locked=false').catch(() => {}); } catch (_) {} });
   $('#gate').classList.add('hidden'); $('#app').classList.remove('hidden');
+  if (appEntered) {
+    for (const a of accounts) { const j = bcGet(a.id); if (j && j.status === 'running') bcLoop(j); }
+    return;
+  }
+  appEntered = true;
   try { applyTheme(store.get('ott_theme', 'midnight'), false); } catch (e) {}
   updateTrialBanner();
   await restorePersisted();
@@ -597,6 +641,7 @@ async function enterApp() {
   const scrim = $('#panelScrim');
   if (scrim) scrim.onclick = closeFeature;
   document.addEventListener('keydown', (e) => {
+    if (licLocked) return;
     if (e.key === 'Escape' && openFeatureId) { e.preventDefault(); closeFeature(); }
   });
   const licPill = document.querySelector('.lic-pill');
@@ -609,7 +654,7 @@ async function enterApp() {
   if (accounts.length) switchAccount(accounts[0].id);
   else $('#waEmpty').style.display = 'flex';
   setInterval(pollTick, 3000); // status + lead/reply/command queues in one IPC round-trip
-  setInterval(recheckLicense, 300000); // re-validate license every 5 min (suspend takes effect live)
+  setInterval(recheckLicense, 60000); // check local expiry each minute; server checks are rate limited
   startScheduler();
   // Trigger an update check now that the app is loaded (listeners are attached at script load).
   try { ott.checkUpdate && ott.checkUpdate(); } catch (_) {}
@@ -652,6 +697,7 @@ function createWebview(acc) {
     try {
       await wv.executeJavaScript(engineSrc + ';void 0;', true);
       await wv.executeJavaScript(GROUPS_BOOTSTRAP + ';void 0;', true);
+      await wv.executeJavaScript('window.__ott_lic_locked=' + (licLocked ? 'true' : 'false') + ';void 0;', true);
       wv.dataset.injected = '1';
       applyWaTheme(acc.id); applyAutoreply(acc.id); applyGuard(acc.id); applyBlur(acc.id);
       applyQuickReplies(acc.id); applyLeadButton(acc.id); applyChatWidget(acc.id);
@@ -674,7 +720,7 @@ function switchAccount(id) {
   try { refreshRailBadges(); if (openFeatureId === 'home') refreshPanel('home'); } catch (_) {}
 }
 function activeWv() { return activeId ? document.querySelector(`webview[data-acc="${activeId}"]`) : null; }
-async function waExec(expr) { const w = activeWv(); if (!w) throw new Error('No active account'); return w.executeJavaScript(expr); }
+async function waExec(expr) { if (licLocked) throw new Error('licence_locked'); const w = activeWv(); if (!w) throw new Error('No active account'); return w.executeJavaScript(expr); }
 
 // A small input dialog in the app's own modal style — window.prompt does not exist in
 // Electron, and renaming should not need a settings screen.
@@ -753,7 +799,7 @@ return o;})()`;
 
 let _pollBusy = false;
 async function pollTick() {
-  if (_pollBusy) return;                              // never stack round-trips
+  if (licLocked || _pollBusy) return;                              // never stack round-trips
 
   // Every injected account, not just the visible one.
   //
@@ -776,6 +822,15 @@ async function pollTick() {
       try { return { acc: w.dataset.acc, info: await w.executeJavaScript(POLL_EXPR) }; }
       catch { return null; }
     }));
+    if (licLocked) {
+      for (const r of results) if (r && r.info) {
+        const q = r.info;
+        if (q.leads && q.leads.length) q.leads.forEach(saveLead);
+        const restore = `window.__ott_inq=(window.__ott_inq||[]).concat(${JSON.stringify(q.incoming||[])});window.__ott_cmdq=(window.__ott_cmdq||[]).concat(${JSON.stringify(q.cmds||[])});window.__ott_actq=(window.__ott_actq||[]).concat(${JSON.stringify(q.acts||[])});window.__ott_ownerq=(window.__ott_ownerq||[]).concat(${JSON.stringify(q.owners||[])});`;
+        try { await document.querySelector(`webview[data-acc="${r.acc}"]`)?.executeJavaScript(restore); } catch (_) {}
+      }
+      return;
+    }
 
     let statusChanged = false;
     for (const r of results) {
@@ -833,7 +888,7 @@ function bgEnd(t) {
   refreshRailBadges();
 }
 // Sleep that wakes early when the task is stopped.
-async function bgSleep(t, ms) { const end = Date.now() + ms; while (!t.stopped && Date.now() < end) await sleep(Math.min(300, end - Date.now())); }
+async function bgSleep(t, ms) { const end = Date.now() + ms; while (!licLocked && !t.stopped && Date.now() < end) await sleep(Math.min(300, end - Date.now())); }
 
 // ================= feature rail + panel =================
 let pendingChatFilter = null;
@@ -949,6 +1004,7 @@ const NO_ACCOUNT_NEEDED = new Set(['backup', 'home', 'cloudapi']);
 const WIDE_FEATURES = new Set(['gbroadcast', 'leads', 'invoice', 'cloudapi']);
 
 function openFeature(f) {
+  if (licLocked) return;
   if (!NO_ACCOUNT_NEEDED.has(f.id) && !activeWv()) return toast('Add a WhatsApp account first', 'err');
   const panel = $('#featurePanel');
   const wasHidden = panel.classList.contains('hidden');
@@ -1045,20 +1101,22 @@ function makeDraggable(win, handle) {
 function spin(t) { return t.replace(/\{([^{}]+)\}/g, (_, g) => { const o = g.split('|'); return o[Math.floor(Math.random() * o.length)]; }); }
 function withSignature(t) { const s = store.get('ott_sig', { on: false, text: '' }); return s.on && s.text ? `${t}\n${s.text}` : t; }
 async function sendText(number, text) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us');
   const body = JSON.stringify(spin(withSignature(text)));
-  const expr = `(async()=>{try{const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExec(expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 async function isConnected() { try { return await waExec("(async()=>{try{return (await WPP.conn.isAuthenticated())===true}catch(e){return false}})()"); } catch { return false; } }
 async function sendMedia(number, dataUrl, caption, filename) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us');
   const content = JSON.stringify(dataUrl);
   const cap = JSON.stringify(spin(withSignature(caption || '')));
   const fn = JSON.stringify(filename || 'file');
-  const expr = `(async()=>{try{const r=await WPP.chat.sendFileMessage(${jid},${content},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${jid},${content},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExec(expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 
@@ -1120,29 +1178,37 @@ async function bcLoop(job) {
     while (job.status === 'running') {
       const next = job.items.find((r) => !job.res[r.jid]);
       if (!next) { job.status = 'done'; job.finishedAt = Date.now(); break; }
-      if (!(await isConnectedOn(job.accId))) { job.status = 'paused'; job.note = 'WhatsApp is not linked on ' + (job.accName || 'this account') + '. Reconnect it, then press Resume.'; break; }
+      const connected = await isConnectedOn(job.accId);
+      if (licLocked) break;
+      if (!connected) { job.status = 'paused'; job.note = 'WhatsApp is not linked on ' + (job.accName || 'this account') + '. Reconnect it, then press Resume.'; break; }
       if (job.status !== 'running') break;
       if (optoutHas(jidNumber(next.jid))) { job.res[next.jid] = 'x:opted out (STOP)'; job.order.push(next.jid); bcSave(job); bcNotify(); continue; }
       const text = personalize(job.message, next);
       const res = job.file ? await sendMediaToJidOn(job.accId, next.jid, job.file.data, withSignature(text), job.file.name) : await sendToJidOn(job.accId, next.jid, withSignature(text));
+      if (licLocked && !(res && res.ok)) break;
+      if (res && res.locked) break;
       job.res[next.jid] = res && res.ok ? 'ok' : 'x:' + ((res && res.err) || 'failed');
       job.order.push(next.jid);
       if (res && res.ok) sentLogAdd(next.jid);
       bcSave(job); bcNotify();
+      if (licLocked) break;
       if (job.status !== 'running' || !job.items.some((r) => !job.res[r.jid])) continue;
       // Delay is read fresh every time, so changing it while sending takes effect at once.
       const lo = Math.max(1, +job.dmin || 4), hi = Math.max(lo, +job.dmax || lo);
       job.nextAt = Date.now() + Math.round((lo + Math.random() * (hi - lo)) * 1000); bcNotify();
-      while (job.status === 'running' && Date.now() < job.nextAt) await sleep(Math.max(50, Math.min(500, job.nextAt - Date.now())));
+      while (job.status === 'running' && !licLocked && Date.now() < job.nextAt) await sleep(Math.max(50, Math.min(500, job.nextAt - Date.now())));
+      if (licLocked) break;
       job.nextAt = 0;
     }
   } finally {
     job._loop = false; bcSave(job); bcNotify();
     const sp = bcSplit(job);
-    try { store.set('ott_ui_last_bcast', { ts: Date.now(), accId: job.accId, accName: job.accName, total: job.items.length, ok: sp.sent.length, fail: sp.failed.length, stopped: job.status !== 'done' }); } catch (_) {}
-    if (job.audienceId) audTouch(job.audienceId, sp.sent.length);
-    if (job.status === 'done') toast(`Broadcast finished: ${sp.sent.length}/${job.items.length} sent`);
-    else if (job.note && job.note.indexOf('WhatsApp') === 0) toast(job.note, 'err');
+    if (!licLocked) {
+      try { store.set('ott_ui_last_bcast', { ts: Date.now(), accId: job.accId, accName: job.accName, total: job.items.length, ok: sp.sent.length, fail: sp.failed.length, stopped: job.status !== 'done' }); } catch (_) {}
+      if (job.audienceId) audTouch(job.audienceId, sp.sent.length);
+      if (job.status === 'done') toast(`Broadcast finished: ${sp.sent.length}/${job.items.length} sent`);
+      else if (job.note && job.note.indexOf('WhatsApp') === 0) toast(job.note, 'err');
+    }
   }
 }
 
@@ -1859,7 +1925,7 @@ async function sendQuickToActiveChat(it) {
   const wv = document.querySelector(`webview[data-acc="${activeId}"]`);
   if (!wv || !wv.dataset.injected) { toast('Open a WhatsApp chat first', 'err'); return; }
   const payload = JSON.stringify({ text: spin(it.text || ''), data: it.data || null, filename: it.filename || 'file' });
-  const js = `(function(){try{var q=${payload};var c=window.WPP&&WPP.chat.getActiveChat&&WPP.chat.getActiveChat();if(!c)return 'nochat';if(q.data){WPP.chat.sendFileMessage(c.id,q.data,{type:'auto',caption:q.text||'',filename:q.filename,createChat:true});}else{WPP.chat.sendTextMessage(c.id,q.text,{createChat:true});}return 'ok';}catch(e){return 'err:'+(e&&e.message);}})()`;
+  const js = `(function(){try{if(window.__ott_lic_locked)return 'locked';var q=${payload};var c=window.WPP&&WPP.chat.getActiveChat&&WPP.chat.getActiveChat();if(!c)return 'nochat';if(q.data){WPP.chat.sendFileMessage(c.id,q.data,{type:'auto',caption:q.text||'',filename:q.filename,createChat:true});}else{WPP.chat.sendTextMessage(c.id,q.text,{createChat:true});}return 'ok';}catch(e){return 'err:'+(e&&e.message);}})()`;
   const r = await wv.executeJavaScript(js).catch(() => 'err');
   if (r === 'ok') toast('Sent to open chat');
   else if (r === 'nochat') toast('Open a chat in WhatsApp first', 'err');
@@ -2160,11 +2226,12 @@ RENDER.filter = (b) => {
       for (const n of list) {
         if (t.stopped) { line(out, `Stopped after ${results.length} of ${list.length}.`, 'bad'); break; }
         const on = await t.exec(`(async()=>{try{return !!(await WPP.contact.queryExists(${JSON.stringify(n + '@c.us')}))}catch(e){return false}})()`).catch(() => false);
+        if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
         results.push({ number: n, onWhatsApp: on ? 'yes' : 'no' });
         line(out, `${on ? '✓' : '✗'} ${n} — ${on ? 'on WhatsApp' : 'not found'}`, on ? 'ok' : 'bad');
-        await bgSleep(t, 400);
+        await bgSleep(t, 400); if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
       }
-      toast(`Checked ${results.length} · ${results.filter(r => r.onWhatsApp === 'yes').length} on WhatsApp`);
+      if (!licLocked) toast(`Checked ${results.length} · ${results.filter(r => r.onWhatsApp === 'yes').length} on WhatsApp`);
     } finally { bgEnd(t); }
   }
 };
@@ -2220,22 +2287,28 @@ RENDER.extractor = (b) => {
     const s = source.value, f = filter.value; let raw = [];
     if (s === 'contacts') {
       raw = await waExec(`(async()=>{try{${RES};const c=await WPP.contact.list();var o=[];for(var i=0;i<c.length;i++){var x=c[i];if(!(x.isMyContact||x.isAddressBookContact))continue;if(x.id&&(x.id.server==='g.us'||x.id.server==='broadcast'||x.id.server==='newsletter'))continue;var ph='';try{if(x.phoneNumber&&x.phoneNumber.user)ph=String(x.phoneNumber.user);}catch(e){}if(!ph)ph=await _ph(x.id);o.push({number:ph,name:x.name||x.pushname||'',saved:true});}return o;}catch(e){return[]}})()`).catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
     } else if (s === 'chatlist') {
       raw = await waExec(`(async()=>{try{${RES};const l=await WPP.chat.list();var o=[];for(var i=0;i<l.length;i++){var c=l[i];if(c.isGroup||(c.id&&c.id.server==='g.us'))continue;var ph=await _ph(c.id);o.push({number:ph,name:(c.contact&&c.contact.name)||'',saved:!!(c.contact&&c.contact.isMyContact)});}return o;}catch(e){return[]}})()`).catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
     } else if (s === 'groups') {
       const saved = await savedSet(t.acc); let gids = [];
       if (scope.value === 'specific') { if (!gsel.value) return finish('Load & pick a group'); gids = [gsel.value]; }
       else gids = await waExec("(async()=>{try{const g=await window.__ottListGroups();return g.map(x=>x.id&&x.id._serialized).filter(Boolean)}catch(e){return[]}})()").catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
       const seen = new Set();
       for (const gid of gids) {
         if (t.stopped) break;
         const ms = await waExec(`(async()=>{try{${RES};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);o.push({number:ph});}return o;}catch(e){return[]}})()`).catch(() => []);
+        if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
         for (const m of ms) { if (!m.number) { skippedLid++; continue; } if (seen.has(m.number)) continue; seen.add(m.number); raw.push({ number: m.number, name: '', saved: saved.has(m.number) }); }
       }
+      if (licLocked) return;
       rows = applyFilter(raw, f); return finish();
     } else if (s === 'label') {
       if (!lsel.value) return finish('Load & pick a label');
       raw = await waExec(`(async()=>{try{${RES};const l=await WPP.chat.list({withLabels:[${JSON.stringify(lsel.value)}]});var o=[];for(var i=0;i<l.length;i++){var c=l[i];var ph=await _ph(c.id);o.push({number:ph,name:(c.contact&&c.contact.name)||'',saved:!!(c.contact&&c.contact.isMyContact)});}return o;}catch(e){return[]}})()`).catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
     }
     skippedLid += raw.filter(r => !r.number).length;
     rows = applyFilter(raw.filter(r => r.number), f);
@@ -2451,7 +2524,7 @@ function applyQuickReplies(accId) {
   const js = `window.__ott_quick=${JSON.stringify(replies)};window.__ott_tc=${JSON.stringify(C)};(function(){
     ${MENU_GUARD}
     function insert(text){var box=document.querySelector('#main footer [contenteditable="true"]')||document.querySelector('footer [contenteditable="true"]')||document.querySelector('#main [contenteditable="true"]');if(!box)return;box.focus();try{var dt=new DataTransfer();dt.setData('text/plain',String(text));box.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));return;}catch(e){}try{var lines=String(text).replace(/\\r\\n?/g,'\\n').split('\\n');for(var i=0;i<lines.length;i++){if(i>0)document.execCommand('insertLineBreak');if(lines[i])document.execCommand('insertText',false,lines[i]);}}catch(e){}}
-    function act(q){if(q&&q.data){try{var c=window.WPP&&WPP.chat.getActiveChat&&WPP.chat.getActiveChat();if(c){WPP.chat.sendFileMessage(c.id,q.data,{type:'auto',caption:q.text||'',filename:q.filename||'file',createChat:true});}}catch(e){}}else{insert((q&&q.text)||'');}}
+    function act(q){if(window.__ott_lic_locked)return;if(q&&q.data){try{var c=window.WPP&&WPP.chat.getActiveChat&&WPP.chat.getActiveChat();if(c){WPP.chat.sendFileMessage(c.id,q.data,{type:'auto',caption:q.text||'',filename:q.filename||'file',createChat:true});}}catch(e){}}else{insert((q&&q.text)||'');}}
     /* One stylesheet instead of a cssText string per chip — hover and focus states are
        impossible with inline styles, and this is what makes the bar match the extension. */
     function css(){
@@ -2842,8 +2915,15 @@ const GB_FETCH = `(async()=>{try{/*__ott_gb_fetch*/
   }).filter(function(x){return x.id});
 }catch(e){return[]}})()`;
 
+// Short fingerprint of a post, so resume progress never stores a second copy of its media.
+function lockSig(parts) {
+  const t = JSON.stringify(parts); let h = 5381;
+  for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0;
+  return t.length + ':' + h.toString(36);
+}
 let _gbBusy = false;
 async function gbTick() {
+  if (licLocked) return;
   if (_gbBusy) return;
   const c = gbLoad(); const now = Date.now();
   const due = c.offers.find((o) => o.on && o.nextRun && o.nextRun <= now);
@@ -2860,6 +2940,7 @@ async function gbTick() {
   await gbPost(due.id, false);
 }
 async function gbPost(offerId, manual) {
+  if (licLocked) return;
   if (_gbBusy) { if (manual) toast('Another group post is still going out', 'err'); return; }
   const c = gbLoad(); const o = c.offers.find((x) => x.id === offerId); if (!o) return;
   const jids = gbTargets(c, o.labelIds);
@@ -2871,33 +2952,57 @@ async function gbPost(offerId, manual) {
   }
   const accId = c.accId && document.querySelector(`webview[data-acc="${c.accId}"]`) ? c.accId : activeId;
   // Not linked: a scheduled post retries on the next tick until it is too late (see gbTick).
-  if (!(await isConnectedOn(accId))) { if (manual) toast('WhatsApp not linked', 'err'); return; }
+  const connected = await isConnectedOn(accId);
+  if (licLocked) return;
+  if (!connected) { if (manual) toast('WhatsApp not linked', 'err'); return; }
   _gbBusy = true; gbProgress = { offerId, done: 0, total: jids.length };
   let ok = 0, fail = 0; const failed = [], errs = {}, results = []; let stopNote = '';
+  let lockRemaining = null, lockSignature = '', resumed = false;
+  const sentJids = [];
   const addFailure = (jid, reason, skipped) => {
     fail++; errs[reason] = (errs[reason] || 0) + 1;
     if (failed.length < 10) failed.push(`${(c.groups[jid] && c.groups[jid].name) || jidNumber(jid)} — ${reason}`);
     results.push({ ok: false, skipped: !!skipped });
   };
   try {
-    for (const jid of jids) {
+    const signature = lockSig([o.text || '', o.data || '', o.filename || '', o.labelIds || [], jids]);
+    lockSignature = signature;
+    const resume = o.lockResume && o.lockResume.sig === signature && Date.now() - o.lockResume.ts <= 86400000 ? o.lockResume.jids : null;
+    resumed = !!resume;
+    const roundJids = resume ? jids.filter(jid => resume.includes(jid)) : jids;
+    for (let ji = 0; ji < roundJids.length; ji++) {
+      const jid = roundJids[ji];
+      if (licLocked) break;
       const g = c.groups[jid];
       if (g && g.announce && g.admin === false) { addFailure(jid, 'only admins can post', true); gbProgress.done++; continue; }
       const r = o.data ? await sendMediaToJidOn(accId, jid, o.data, o.text, o.filename) : await sendToJidOn(accId, jid, o.text);
-      if (r && r.ok) { ok++; results.push({ ok: true }); }
+      if (licLocked && !(r && r.ok)) break;
+      if (r && r.locked) break;
+      if (r && r.ok) { sentJids.push(jid); ok++; results.push({ ok: true }); }
       else { addFailure(jid, (r && r.err) || 'failed', false); }
       gbProgress.done++;
       if (!(r && r.ok) && gbShouldStop(results)) {
-        stopNote = (await isConnectedOn(accId)) ? `stopped after ${gbFailureStreak(results)} failures in a row — ${gbTopReason(errs) || 'failed'}` : 'stopped — WhatsApp disconnected';
+        const stillConnected = await isConnectedOn(accId);
+        if (licLocked) break;
+        stopNote = stillConnected ? `stopped after ${gbFailureStreak(results)} failures in a row — ${gbTopReason(errs) || 'failed'}` : 'stopped — WhatsApp disconnected';
         break;
       }
-      if (gbProgress.done < jids.length) await sleep((c.gapMin + Math.random() * Math.max(0, c.gapMax - c.gapMin)) * 1000);
+      if (ji + 1 < roundJids.length) { await sleep((c.gapMin + Math.random() * Math.max(0, c.gapMax - c.gapMin)) * 1000); if (licLocked) break; }
     }
+    if (licLocked) lockRemaining = roundJids.filter(jid => !sentJids.includes(jid));
   } finally {
     _gbBusy = false; gbProgress = null;
     // Re-read: the user may have edited other offers while this one was sending.
     const fresh = gbLoad(); const f = fresh.offers.find((x) => x.id === offerId);
+    // Locked part-way: keep the offer due and remember who is left. A lock that lands after
+    // the last group is a finished round, or everyone would get the post again.
+    if (lockRemaining && lockRemaining.length) {
+      if (f && (sentJids.length || resumed)) f.lockResume = { jids: lockRemaining, ts: Date.now(), sig: lockSignature };
+      gbSave(fresh); refreshPanel('gbroadcast');
+      return;
+    }
     if (f) {
+      delete f.lockResume;
       f.lastRun = Date.now(); f.lastOk = ok; f.lastFail = fail; f.runs = (f.runs || 0) + 1;
       if (f.mode === 'once' && !manual) { f.on = false; f.status = stopNote ? 'stopped' : 'sent'; f.nextRun = 0; }
       else if (f.mode !== 'once') f.nextRun = f.on ? gbNextRun(f) : 0;
@@ -3845,10 +3950,12 @@ function getCommentFlowEngine() {
 // One timer for everything, so retries and the regular sync can never pile up.
 function cfSchedule(ms) { clearTimeout(cfTimer); cfTimer = setTimeout(() => runCommentFlowSync(), ms); }
 async function runCommentFlowSync(force = false) {
+  if (licLocked) { cfSchedule(60000); return { ok: false, code: 'licence_locked' }; }
   const engine = getCommentFlowEngine(); if (engine.busy) return { ok: false, code: 'busy' };
   clearTimeout(cfTimer);
   const running = engine.run(force); cfPaint(false);
   let r; try { r = await running; } catch (_) { r = { ok: false, code: 'failed' }; }
+  if (licLocked) { cfSchedule(60000); cfPaint(true); return { ok: false, code: 'licence_locked' }; }
   if (r.code === 'cancelled') return r;   // whoever cancelled it decides what happens next
   rebuildCfAudience();
   if (r.ok) { cfBackoff = 0; cfSchedule(CF_EVERY); }
@@ -3880,6 +3987,7 @@ function startSequence(leadId, seqId) {
   store.set('ott_leads', leads); toast('Follow-up started');
 }
 function leadFollowupTick() {
+  if (licLocked) return;
   const leads = store.get('ott_leads', []); const seqs = store.get('ott_lead_seqs', []); const now = Date.now(); let ch = false;
   for (const L of leads) {
     if (!L.seqActive || !L.seqId) continue;
@@ -3906,6 +4014,8 @@ async function sendFollowup(L, step) {
   const accId = L.accId && document.querySelector(`webview[data-acc="${L.accId}"]`) ? L.accId : activeId;
   const jid = digits(L.number) + '@c.us';
   const r = step.data ? await sendMediaToJidOn(accId, jid, step.data, step.text, step.filename) : await sendToJidOn(accId, jid, step.text);
+  if (r && r.locked) return r;
+  if (licLocked && !(r && r.ok)) return { ok: false, locked: true };
   const leads = store.get('ott_leads', []); const LL = leads.find(x => x.id === L.id);
   if (LL) { LL.logs = [{ ts: Date.now(), text: (step.text || step.filename || 'follow-up').slice(0, 40), ok: r.ok }, ...(LL.logs || [])].slice(0, 30); store.set('ott_leads', leads); }
 }
@@ -4360,24 +4470,25 @@ function applyAutoreply(accId) {
   const rules = cfg.on ? cfg.rules.filter(r => r.keyword && r.reply).map(r => ({ type: r.type || 'contains', keyword: r.keyword, reply: r.reply })) : [];
   const fallback = cfg.on ? (cfg.fallback || '') : '';
   const js = `${PH_RESOLVER};window.__ott_rules=${JSON.stringify(rules)};window.__ott_fallback=${JSON.stringify(fallback)};
-    if(!window.__ott_ar){window.__ott_ar=true;try{WPP.on('chat.new_message',async(m)=>{try{
+    if(!window.__ott_ar){window.__ott_ar=true;try{WPP.on('chat.new_message',async(m)=>{try{if(window.__ott_lic_locked)return;
       if(!m||m.fromMe)return;const body=((m.body)||'').toLowerCase().trim();let matched=false;
       var ow=window.__ott_optwords||[];if(ow.length&&ow.indexOf(body.replace(/[\\s.!?,;:'"*_~-]+/g,' ').trim())>=0)return;
       var oo=window.__ott_optout||[];if(oo.length){var pn='';try{pn=String((await _ph(m.from))||(m.from&&m.from.server==='c.us'?m.from.user:'')||'').replace(/\\D/g,'').slice(-10);}catch(e){}if(pn.length>=7&&oo.indexOf(pn)>=0)return;}
       for(const r of (window.__ott_rules||[])){const k=(r.keyword||'').toLowerCase().trim();if(!k)continue;let hit=false;
         if(r.type==='exact')hit=body===k;else if(r.type==='startsWith')hit=body.startsWith(k);else if(r.type==='endsWith')hit=body.endsWith(k);else hit=body.includes(k);
-        if(hit){await WPP.chat.sendTextMessage(m.from,r.reply,{});matched=true;break;}}
-      if(!matched&&window.__ott_fallback){await WPP.chat.sendTextMessage(m.from,window.__ott_fallback,{});}
+        if(hit){if(window.__ott_lic_locked)return;await WPP.chat.sendTextMessage(m.from,r.reply,{});matched=true;break;}}
+      if(!matched&&window.__ott_fallback&&!window.__ott_lic_locked){await WPP.chat.sendTextMessage(m.from,window.__ott_fallback,{});}
     }catch(e){}});}catch(e){}}`;
   wv.executeJavaScript(js).then(() => optoutSync()).catch(() => {});
 }
 
 // ================= exec/send on a specific account =================
-async function waExecOn(accId, expr) { const w = document.querySelector(`webview[data-acc="${accId}"]`); if (!w) throw new Error('no account'); return w.executeJavaScript(expr); }
+async function waExecOn(accId, expr) { if (licLocked) throw new Error('licence_locked'); const w = document.querySelector(`webview[data-acc="${accId}"]`); if (!w) throw new Error('no account'); return w.executeJavaScript(expr); }
 async function sendTextOn(accId, number, text, force) {
+  if (licLocked) return { ok: false, locked: true };
   if (!force && optoutJid(number)) return OPTOUT_RES;
   const jid = JSON.stringify(digits(number) + '@c.us'); const body = JSON.stringify(spin(withSignature(text)));
-  const expr = `(async()=>{try{const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+  const expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${jid},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   try { return await waExecOn(accId, expr); } catch (e) { return { ok: false, err: String(e) }; }
 }
 async function isConnectedOn(accId) { try { return await waExecOn(accId, "(async()=>{try{return (await WPP.conn.isAuthenticated())===true}catch(e){return false}})()"); } catch { return false; } }
@@ -4387,6 +4498,7 @@ let schedulerStarted = false;
 function startScheduler() {
   if (schedulerStarted) return; schedulerStarted = true;
   setInterval(() => {
+    if (licLocked) return;
     const now = Date.now();
     for (const job of store.get('ott_schedule', [])) {
       const due = job.status === 'pending' && new Date(job.when).getTime() <= now;
@@ -4421,6 +4533,7 @@ async function autopostTick() {
   await postOffer(false);
 }
 async function postOffer(manual) {
+  if (licLocked) return;
   const cfg = store.get('ott_offers', null);
   if (!cfg || !(cfg.offers || []).length || !(cfg.targets || []).length) { if (manual) toast('Add an offer and target groups first', 'err'); return; }
   _autopostBusy = true;
@@ -4429,29 +4542,52 @@ async function postOffer(manual) {
     const offer = cfg.offers[idx];
     const accId = cfg.accId && document.querySelector(`webview[data-acc="${cfg.accId}"]`) ? cfg.accId : activeId;
     let ok = 0, fail = 0; const failed = [], errs = {}, results = []; let stopNote = '';
+    const signature = lockSig([offer.text || '', offer.data || '', offer.filename || '', cfg.targets]);
+    const resume = offer.lockResume && offer.lockResume.sig === signature && Date.now() - offer.lockResume.ts <= 86400000 ? offer.lockResume.jids : null;
+    const targets = resume ? cfg.targets.filter(jid => resume.includes(jid)) : cfg.targets;
+    const sentJids = [];
     const gb = gbLoad(); const groups = gb.accId === accId ? gb.groups : {};
     const addFailure = (jid, reason, skipped) => {
       fail++; errs[reason] = (errs[reason] || 0) + 1;
       if (failed.length < 10) failed.push(`${(groups[jid] && groups[jid].name) || jidNumber(jid)} — ${reason}`);
       results.push({ ok: false, skipped: !!skipped });
     };
-    for (const jid of cfg.targets) {
+    for (let ji = 0; ji < targets.length; ji++) {
+      const jid = targets[ji];
+      if (licLocked) break;
       const g = groups[jid];
       if (g && g.announce && g.admin === false) { addFailure(jid, 'only admins can post', true); continue; }
       const r = offer.data ? await sendMediaToJidOn(accId, jid, offer.data, offer.text, offer.filename) : await sendToJidOn(accId, jid, offer.text);
-      if (r && r.ok) { ok++; results.push({ ok: true }); }
+      if (licLocked && !(r && r.ok)) break;
+      if (r && r.locked) break;
+      if (r && r.ok) { sentJids.push(jid); ok++; results.push({ ok: true }); }
       else {
         addFailure(jid, (r && r.err) || 'failed', false);
         if (gbShouldStop(results)) {
-          stopNote = (await isConnectedOn(accId)) ? `stopped after ${gbFailureStreak(results)} failures in a row — ${gbTopReason(errs) || 'failed'}` : 'stopped — WhatsApp disconnected';
+          const stillConnected = await isConnectedOn(accId);
+          if (licLocked) break;
+          stopNote = stillConnected ? `stopped after ${gbFailureStreak(results)} failures in a row — ${gbTopReason(errs) || 'failed'}` : 'stopped — WhatsApp disconnected';
           break;
         }
       }
       await sleep(1500);
+      if (licLocked) break;
+    }
+    const remaining = licLocked ? targets.filter(jid => !sentJids.includes(jid)) : [];
+    if (remaining.length) {
+      const fresh = store.get('ott_offers', null);
+      // These offers have no id, so find this one by its content.
+      const f = fresh && (fresh.offers || []).find(x => lockSig([x.text || '', x.data || '', x.filename || '', fresh.targets || []]) === signature);
+      if (f) {
+        if (sentJids.length || resume) f.lockResume = { jids: remaining, ts: Date.now(), sig: signature };
+        store.set('ott_offers', fresh);
+      }
+      return;
     }
     // Re-read: the user may have switched auto-post off or edited offers while this was sending.
     const fresh = store.get('ott_offers', null) || cfg;
     fresh.lastPostTs = Date.now(); fresh.nextIndex = (idx + 1) % Math.max(1, (fresh.offers || []).length);
+    (fresh.offers || []).forEach(x => { delete x.lockResume; });
     fresh.logs = [{ ts: Date.now(), text: (offer.text || offer.filename || 'offer').slice(0, 40), ok, fail, manual: !!manual, failed: failed.slice(0, 10), errs, note: stopNote }, ...(fresh.logs || [])].slice(0, 60);
     store.set('ott_offers', fresh);
     if (openFeatureId === 'autopost') refreshPanel('autopost');
@@ -4459,14 +4595,16 @@ async function postOffer(manual) {
   } finally { _autopostBusy = false; }
 }
 async function sendToJidOn(accId, jid, text) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(text || ''));
-  return waExecOnTimed(accId, `(async()=>{try{const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
+  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
 async function sendMediaToJidOn(accId, jid, dataUrl, caption, filename) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(caption || '')), fn = JSON.stringify(filename || 'file');
-  return waExecOnTimed(accId, `(async()=>{try{const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
+  return waExecOnTimed(accId, `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`);
 }
 async function waExecOnTimed(accId, expr) {
   let timer;
@@ -4512,7 +4650,9 @@ async function runSchedule(job) {
   if (_schedRunning.has(job.id)) return;
   _schedRunning.add(job.id);
   try {
-    if (!(await isConnectedOn(job.accId))) {
+    const connected = await isConnectedOn(job.accId);
+    if (licLocked) return;
+    if (!connected) {
       const j = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!j || j.status !== 'sending') return;   // paused or cancelled meanwhile
       if (j.idx || j.prevSent) {
@@ -4528,6 +4668,7 @@ async function runSchedule(job) {
     { const j0 = store.get('ott_schedule', []).find(x => x.id === job.id); if (j0) schedPatch(j0.id, { firstWhen: j0.firstWhen || j0.when, note: '' }); }
     schedRedraw();
     for (;;) {
+      if (licLocked) break;
       const j = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!j || j.status !== 'sending') break;                   // paused, edited or cancelled
       const idx = j.idx || 0;
@@ -4562,11 +4703,14 @@ async function runSchedule(job) {
       let r; _schedSending.add(j.id);
       try { r = await sendTextOn(j.accId, j.numbers[idx], j.optNote ? j.message + '\n\n' + j.optNote : j.message); }
       finally { _schedSending.delete(j.id); }
+      if (licLocked && !(r && r.ok)) break;
+      if (r && r.locked) break;
       const cur = store.get('ott_schedule', []).find(x => x.id === job.id);
       if (!cur) break;
       // Count the send even if the user paused meanwhile; the pause applies before the next number.
       const streak = r.ok ? 0 : (cur.failStreak || 0) + 1;
       schedPatch(cur.id, { idx: idx + 1, ok: (cur.ok || 0) + (r.ok ? 1 : 0), fail: (cur.fail || 0) + (r.ok ? 0 : 1), failStreak: streak, dayKey: today, dayCount: dayCount + 1, hourKey: hour, hourCount: hourCount + 1 });
+      if (licLocked) break;
       // Several failures in a row usually mean the account is restricted or logged out, or the
       // list is bad. Stop before it gets worse; the user checks and presses Resume.
       if (cur.stopAfter > 0 && streak >= cur.stopAfter) {
@@ -4584,13 +4728,21 @@ async function runSchedule(job) {
         break;
       }
       schedRedraw();
-      if (idx + 1 < cur.numbers.length) await sleep(gap * 1000);
+      if (idx + 1 < cur.numbers.length) { await sleep(gap * 1000); if (licLocked) break; }
     }
   } finally { _schedRunning.delete(job.id); schedRedraw(); }
 }
 async function fireReminder(r) {
+  if (licLocked) { setJobStatus('ott_reminders', r.id, 'pending'); return { locked: true }; }
   // Optional WhatsApp send is still supported, but a reminder is now primarily an alarm.
-  if (r.number && await isConnectedOn(r.accId)) await sendTextOn(r.accId, r.number, r.text);
+  if (r.number) {
+    const connected = await isConnectedOn(r.accId);
+    if (licLocked) { setJobStatus('ott_reminders', r.id, 'pending'); return { locked: true }; }
+    if (connected) {
+    const sent = await sendTextOn(r.accId, r.number, r.text);
+    if ((sent && sent.locked) || (licLocked && !(sent && sent.ok))) { setJobStatus('ott_reminders', r.id, 'pending'); return { locked: true }; }
+    }
+  }
   try { new Notification(BRAND.name + ' · Reminder', { body: r.title || r.text }); } catch (_) {}
   showAlarm(r);
   if (r.repeat === 'daily') {
@@ -4685,7 +4837,7 @@ function applyGuard(accId) {
         WPP.on('chat.new_message',_gOnMsg); window.__ott_guard_init=true; return true;
       }catch(e){return false;}
     }
-    function _gOnMsg(m){(async(m)=>{try{
+    function _gOnMsg(m){(async(m)=>{try{if(window.__ott_lic_locked)return;
       const g=window.__ott_guard; if(!g||!g.on||!m||m.fromMe)return;
       const chatId=m.from&&(m.from._serialized||m.from); if(!chatId||!String(chatId).endsWith('@g.us'))return;
       const cfg=(g.groups||{})[chatId]; if(!cfg)return;
@@ -4694,7 +4846,8 @@ function applyGuard(accId) {
       const hasBanned=(cfg.banned||[]).some(w=>w&&low.includes(String(w).toLowerCase()));
       if((cfg.deleteLinks&&hasLink)||hasBanned){
         try{await WPP.chat.deleteMessage(chatId,[m.id&&(m.id._serialized||m.id)],true,true)}catch(e){}
-        if(cfg.warn){const s=m.author&&(m.author._serialized||m.author); if(s){window.__ott_gw[chatId]=window.__ott_gw[chatId]||{};const c=(window.__ott_gw[chatId][s]||0)+1;window.__ott_gw[chatId][s]=c; if(c>=(cfg.max||3)){try{await WPP.group.removeParticipants(chatId,[s])}catch(e){}}}}
+        if(window.__ott_lic_locked)return;
+        if(cfg.warn){const s=m.author&&(m.author._serialized||m.author); if(s){window.__ott_gw[chatId]=window.__ott_gw[chatId]||{};const c=(window.__ott_gw[chatId][s]||0)+1;window.__ott_gw[chatId][s]=c; if(c>=(cfg.max||3)&&!window.__ott_lic_locked){try{await WPP.group.removeParticipants(chatId,[s])}catch(e){}}}}
       }
     }catch(e){}})(m);}
     if(!_ghook()){var _gt=setInterval(function(){if(_ghook())clearInterval(_gt);},1000);}`;
@@ -5024,13 +5177,15 @@ RENDER.grouputils = (b) => {
               const r = file
                 ? await sendMediaToJidOn(t.acc, g.jid, file.data, text, file.name)
                 : await sendToJidOn(t.acc, g.jid, text);
+              if ((licLocked && !(r && r.ok)) || (r && r.locked)) { line(out, 'Stopped — licence expired', 'bad'); break; }
               done++; if (r.ok) ok++;
               line(out, (r.ok ? '✓ ' : '✗ ') + (g.name || g.jid) + (r.ok ? '' : ' — ' + (r.err || 'failed')), r.ok ? 'ok' : 'bad');
               barI.style.width = Math.round((done / sel.length) * 100) + '%';
-              if (done < sel.length) await bgSleep(t, wait);
+              if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
+              if (done < sel.length) { await bgSleep(t, wait); if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; } }
             }
           } finally { bgEnd(t); }
-          toast(`Posted to ${ok}/${sel.length} group(s)`, ok ? 'ok' : 'err');
+          if (!licLocked) toast(`Posted to ${ok}/${sel.length} group(s)`, ok ? 'ok' : 'err');
         } }, 'Post to selected groups'),
         el('button', { className: 'btn ghost', style: { color: 'var(--danger)' }, onclick: async () => {
           const sel = picker ? picker.selected() : [];
@@ -5041,11 +5196,13 @@ RENDER.grouputils = (b) => {
             for (const g of sel) {
               if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
               const r = await t.exec(`(async()=>{try{await WPP.group.leave(${JSON.stringify(g.jid)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+              if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
               line(out, (r.ok ? '✓ left ' : '✗ ') + (g.name || g.jid), r.ok ? 'ok' : 'bad');
               await bgSleep(t, 700);
+              if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
             }
           } finally { bgEnd(t); }
-          if (activeId === t.acc) load();
+          if (activeId === t.acc && !licLocked) load();
         } }, 'Leave selected')),
       bar, out);
   }
@@ -5065,11 +5222,12 @@ RENDER.grouputils = (b) => {
       const t = bgBegin('grouputils', b, `Joining ${list.length} groups`); if (!t) return;
       out.innerHTML = ''; const d = Math.max(3, +delay.value || 8); let ok = 0, n = 0;
       try {
-        for (const lk of list) { if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
+        for (const lk of list) { if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; } if (t.stopped) { line(out, 'Stopped.', 'bad'); break; }
           const r = await t.exec(`(async()=>{try{await WPP.group.join(${JSON.stringify(lk)});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
-          n++; if (r.ok) ok++; line(out, `${r.ok ? '✓ joined' : '✗ ' + (r.err || 'failed')}  ${lk.slice(0, 42)}`, r.ok ? 'ok' : 'bad'); if (n < list.length) await bgSleep(t, d * 1000); }
+          if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
+          n++; if (r.ok) ok++; line(out, `${r.ok ? '✓ joined' : '✗ ' + (r.err || 'failed')}  ${lk.slice(0, 42)}`, r.ok ? 'ok' : 'bad'); if (n < list.length) { await bgSleep(t, d * 1000); if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; } } }
       } finally { bgEnd(t); }
-      toast(`Joined ${ok}/${list.length}`);
+      if (!licLocked) toast(`Joined ${ok}/${list.length}`);
     }
   }
 
@@ -5087,15 +5245,21 @@ RENDER.grouputils = (b) => {
     async function destroyRun(t, gid) {
       const waExec = t.exec;
       const me = await waExec("(async()=>{try{return WPP.conn.getMyUserId().user}catch(e){return ''}})()").catch(() => '');
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
       const ids = await waExec(`(async()=>{try{${PH_RESOLVER};const p=await WPP.group.getParticipants(${JSON.stringify(gid)});var o=[];for(var i=0;i<p.length;i++){var ph=await _ph(p[i].id);o.push(ph?ph+'@c.us':((p[i].id&&p[i].id._serialized)||''));}return o.filter(Boolean)}catch(e){return[]}})()`).catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
       const targets = ids.filter(x => x && (!me || x.indexOf(me) === -1));
       out.innerHTML = ''; line(out, `Removing ${targets.length} members…`);
       for (let i = 0; i < targets.length; i += 5) {
+        if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
         if (t.stopped) { line(out, `Stopped — ${i} of ${targets.length} removed. You are still in the group.`, 'bad'); return; }
         const batch = targets.slice(i, i + 5);
         await waExec(`(async()=>{try{await WPP.group.removeParticipants(${JSON.stringify(gid)},${JSON.stringify(batch)})}catch(e){}})()`).catch(() => {});
+        if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
         line(out, `removed ${Math.min(i + 5, targets.length)}/${targets.length}`); await sleep(900);
+        if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
       }
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); return; }
       await waExec(`(async()=>{try{await WPP.group.leave(${JSON.stringify(gid)})}catch(e){}})()`).catch(() => {});
       line(out, 'Group destroyed — members removed, you left.', 'ok'); toast('Group destroyed'); if (activeId === t.acc) loadGroupsInto(sel);
     }
@@ -5600,13 +5764,14 @@ async function sendDealMsg(d, kind) {
   if (!body) return { ok: false };
   const accId = d.accId && document.querySelector(`webview[data-acc="${d.accId}"]`) ? d.accId : activeId;
   const r = await sendToJidOn(accId, digits(d.number) + '@c.us', body);
-  dealLog(d.id, (kind === 'feedback' ? 'Feedback check-in' : 'Renewal reminder') + (r.ok ? ' sent' : ' failed'), r.ok);
+  if ((r && r.ok) || (!licLocked && !(r && r.locked))) dealLog(d.id, (kind === 'feedback' ? 'Feedback check-in' : 'Renewal reminder') + (r.ok ? ' sent' : ' failed'), r.ok);
   return r;
 }
 
 // Runs on the shared 15s scheduler tick. Marks the flag before sending so a slow send
 // cannot be started twice by the next tick.
 function dealTick() {
+  if (licLocked) return;
   const cfg = dealCfg();
   const ds = store.get('ott_deals', []); const now = Date.now(); let ch = false;
   for (const d of ds) {
@@ -5916,14 +6081,16 @@ function wrapSel(ta, before, after) {
   ta.focus(); ta.selectionStart = s + before.length; ta.selectionEnd = s + before.length + sel.length;
 }
 async function sendToJid(jid, text) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const body = JSON.stringify(spin(withSignature(text)));
-  return waExec(`(async()=>{try{const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendTextMessage(${JSON.stringify(jid)},${body},{createChat:true,linkPreview:false});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
 async function sendMediaToJid(jid, dataUrl, caption, filename) {
+  if (licLocked) return { ok: false, locked: true };
   if (optoutJid(jid)) return OPTOUT_RES;
   const c = JSON.stringify(dataUrl), cap = JSON.stringify(spin(withSignature(caption || ''))), fn = JSON.stringify(filename || 'file');
-  return waExec(`(async()=>{try{const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
+  return waExec(`(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};const r=await WPP.chat.sendFileMessage(${JSON.stringify(jid)},${c},{type:'auto',caption:${cap},filename:${fn},createChat:true});const s=r&&r.sendMsgResult&&r.sendMsgResult.messageSendResult;if(s&&s!=='OK')return{ok:false,err:String(s)};if(r&&Number(r.ack)<0)return{ok:false,err:'ACK_'+r.ack};return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch(e => ({ ok: false, err: String(e) }));
 }
 function checkList(items, preselect) {
   const all = chk(false);
@@ -6150,12 +6317,12 @@ async function postStatusItem(accId, item) {
   let expr;
   if (item.kind === 'text') {
     const body = JSON.stringify(String(item.text || ''));
-    expr = `(async()=>{try{if(!WPP.status||!WPP.status.sendTextStatus)return{ok:false,err:'Status is not available on this WhatsApp yet'};await WPP.status.sendTextStatus(${body},{backgroundColor:'#0b3d2e',font:2});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+    expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};if(!WPP.status||!WPP.status.sendTextStatus)return{ok:false,err:'Status is not available on this WhatsApp yet'};await WPP.status.sendTextStatus(${body},{backgroundColor:'#0b3d2e',font:2});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   } else {
     const data = JSON.stringify(item.data);
     const cap = JSON.stringify(item.caption || '');
     const api = item.kind === 'video' ? 'sendVideoStatus' : 'sendImageStatus';
-    expr = `(async()=>{try{if(!WPP.status||!WPP.status.${api})return{ok:false,err:'Status is not available on this WhatsApp yet'};await WPP.status.${api}(${data},{caption:${cap}});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
+    expr = `(async()=>{try{if(window.__ott_lic_locked)return{ok:false,locked:true};if(!WPP.status||!WPP.status.${api})return{ok:false,err:'Status is not available on this WhatsApp yet'};await WPP.status.${api}(${data},{caption:${cap}});return{ok:true}}catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`;
   }
   try { return await waExecOn(accId, expr); } catch (e) { return { ok: false, err: String(e.message || e) }; }
 }
@@ -6164,10 +6331,12 @@ async function postStatusPack(accId, pack) {
   const items = statusItemsToPost(pack);
   let sent = 0, fail = 0, err = '';
   for (let i = 0; i < items.length; i++) {
+    if (licLocked) return { ok: false, locked: true, sent, fail, err: 'licence_locked' };
     const r = await postStatusItem(accId, items[i]);
+    if (licLocked) return { ok: false, locked: true, sent, fail, err: 'licence_locked' };
     if (r && r.ok) sent++;
     else { fail++; err = (r && r.err) || 'failed'; }
-    if (i < items.length - 1) await sleep(2000);
+    if (i < items.length - 1) { await sleep(2000); if (licLocked) return { ok: false, locked: true, sent, fail, err: 'licence_locked' }; }
   }
   return { ok: sent > 0 && fail === 0, sent, fail, err };
 }
@@ -6182,11 +6351,13 @@ function cancelStatusPrompt(accId) {
 }
 
 async function runDailyPost(accId) {
+  if (licLocked) return;
   if (statusBusy) return;
   statusBusy = true;
   const pack = statusDoc.packs && statusDoc.packs[accId];
   if (!pack) { statusBusy = false; return; }
   const r = await postStatusPack(accId, pack);
+  if (licLocked || (r && r.locked)) { statusBusy = false; return; }
   if (r.ok) {
     markStatusDay(accId, 'posted');
     toast('Daily status posted (' + r.sent + ')');
@@ -6248,7 +6419,7 @@ function showStatusPrompt(acc) {
 }
 
 function maybeStatusPrompt() {
-  if (!statusReady || statusBusy || statusPrompt) return;
+  if (licLocked || !statusReady || statusBusy || statusPrompt) return;
   const today = localDay();
   for (let i = 0; i < accounts.length; i++) {
     const acc = accounts[i];
@@ -6606,23 +6777,27 @@ async function loadGroupsAndCommunities() {
 }
 
 async function addOneMember(accId, gid, number) {
+  if (licLocked) return { ok: false, locked: true };
   const id = digits(number) + '@c.us';
   return waExecOn(accId, `(async()=>{try{
+    if(window.__ott_lic_locked)return {ok:false,locked:true};
     var pid=${JSON.stringify(id)};
     try{
       var ex=await WPP.contact.queryExists(pid);
       if(ex===false||(ex&&ex.exists===false)) return {ok:false,err:'not on WhatsApp'};
     }catch(e){}
+    if(window.__ott_lic_locked)return {ok:false,locked:true};
     var r=await WPP.group.addParticipants(${JSON.stringify(gid)},[pid]);
     var info=r&&(r[pid]||r[Object.keys(r)[0]]||r);
     var code=info&&(info.code||info.status);
     if(code&&code!==200&&code!==409) return {ok:false,err:String((info&&(info.message||info.text))||('code '+code))};
     return {ok:true};
-  }catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch((e) => ({ ok: false, err: String(e) }));
+  }catch(e){return{ok:false,err:String(e&&e.message||e)}}})()`).catch((e) => licLocked ? ({ ok: false, locked: true }) : ({ ok: false, err: String(e) }));
 }
 
 let _memberAddBusy = false;
 async function memberAddTick() {
+  if (licLocked) return;
   if (_memberAddBusy) return;
   const jobs = memberJobs();
   const job = jobs.find((j) => j.status === 'running' && (j.remaining || []).length);
@@ -6638,12 +6813,15 @@ async function memberAddTick() {
   if (hmNow() < (job.time || '00:00')) return;
   const gapMs = Math.max(3, Number(job.gapSec) || 15) * 1000;
   if (job.lastAddAt && Date.now() - job.lastAddAt < gapMs) return;
-  if (!(await isConnectedOn(job.accId))) return;
+  const connected = await isConnectedOn(job.accId);
+  if (licLocked || !connected) return;
 
   _memberAddBusy = true;
   try {
     const number = job.remaining[0];
     const r = await addOneMember(job.accId, job.groupJid, number);
+    if (r && r.locked) return;
+    if (licLocked && !(r && r.ok)) return;
     job.remaining = job.remaining.slice(1);
     job.done = job.done || [];
     job.done.push({ n: number, ok: !!r.ok, err: r.ok ? '' : (r.err || 'failed'), at: Date.now() });
@@ -6844,6 +7022,7 @@ RENDER.groupextract = (b) => {
         }
         return o;
       }catch(e){return[]}})()`).catch(() => []);
+      if (licLocked) { line(out, 'Stopped — licence expired', 'bad'); break; }
       let got = 0;
       for (const m of (ms || [])) {
         if (me && m.number === me) continue;
@@ -6861,6 +7040,7 @@ RENDER.groupextract = (b) => {
       }
       line(out, `${g.name || g.jid}: ${got} numbers` + ((ms && ms.length > got) ? ` (${ms.length} listed)` : ''));
     }
+      if (licLocked) return;
     stats.textContent = `${rows.length} unique numbers`
       + (skipped ? ` · ${skipped} hidden by WhatsApp privacy` : '');
     out.innerHTML = '';

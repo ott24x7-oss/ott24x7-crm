@@ -19,7 +19,7 @@ function world(job) {
     if (tag === 'input' || tag === 'textarea') w.inputs.push(n);
     return n;
   };
-  const ctx = vm.createContext({ console, RENDER: {}, el, activeId: 'a', accounts: [{ id: 'a', name: 'A' }], pendingChatAction: null, BRAND: { name: 'X' }, FEATURES: [],
+  const ctx = vm.createContext({ console, RENDER: {}, el, licLocked: false, activeId: 'a', accounts: [{ id: 'a', name: 'A' }], pendingChatAction: null, BRAND: { name: 'X' }, FEATURES: [],
     store: { get: (k, d) => structuredClone(data[k] ?? d), set: (k, v) => { data[k] = structuredClone(v); } },
     digits: (s) => String(s).replace(/\D/g, ''), toast: (m) => w.toasts.push(m), refreshRailBadges() {}, optoutHas: () => false, isConnectedOn: async () => w.linked !== false,
     sleep: () => (w.pause ? new Promise((r) => { w.wake = r; }) : Promise.resolve()),

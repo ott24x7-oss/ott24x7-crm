@@ -24,6 +24,7 @@ const cloudapi = createCloudApi({
     return result.canceled || !result.filePaths[0] ? null : { path: result.filePaths[0] };
   },
 });
+cloudapi.setLocked(true);
 
 let win;
 let quitting = false;
@@ -97,6 +98,11 @@ function createWindow() {
       backgroundThrottling: false,
     },
   });
+  win.webContents.on('did-start-navigation', (event, _url, _inPlace, isMainFrame) => {
+    const mainFrame = typeof event?.isMainFrame === 'boolean' ? event.isMainFrame : isMainFrame;
+    const sameDocument = typeof event?.isSameDocument === 'boolean' ? event.isSameDocument : _inPlace;
+    if (mainFrame !== false && !sameDocument) cloudapi.setLocked(true);
+  });
 
   // A recent Chrome UA for the WhatsApp partition so WA Web loads normally.
   const waSession = session.fromPartition(config.WA_PARTITION);
@@ -117,6 +123,10 @@ ipcMain.handle('license:clear', () => { license.clearKey(app); return true; });
 ipcMain.handle('license:activate', (_e, key) => license.activate(key));
 ipcMain.handle('license:validate', (_e, key) => license.validate(key));
 ipcMain.handle('license:trial', () => license.trial());
+ipcMain.handle('license:lock', (e, locked) => {
+  if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame) return false;
+  return cloudapi.setLocked(!!locked);
+});
 ipcMain.handle('commentflow:status', () => commentflow.status());
 ipcMain.handle('commentflow:connect', (_e, key) => commentflow.connect(key));
 ipcMain.handle('commentflow:test', () => commentflow.test());
