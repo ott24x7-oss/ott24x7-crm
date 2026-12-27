@@ -8,7 +8,7 @@ import mac from './mac.js';
 
 const src = fs.readFileSync(new URL('../renderer/app.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const cut = (from, to) => { const a = src.indexOf(from), b = src.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return src.slice(a, b); };
-const code = cut('function gbShouldStop', 'function gbLogResult') + cut('function lockSig(parts)', 'let _gbBusy = false;') + cut('function hourInTz', 'async function sendToJidOn(');
+const code = cut('function gbShouldStop', 'function gbLogResult') + cut('function lockSig(parts)', 'let _gbBusy = false;') + cut('function sendAttachmentKind(', 'async function sendErrorReport(') + cut('function hourInTz', 'async function sendToJidOn(');
 const MIN = 60000;
 
 function world(cfg) {

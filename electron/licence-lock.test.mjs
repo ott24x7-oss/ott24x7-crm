@@ -170,8 +170,9 @@ test('bcLoop stays running when locked by its connection check', async () => {
 
 test('gbPost and postOffer resume only the groups not sent in a locked round', async () => {
   const sigCode = cut('function lockSig(parts)', 'let _gbBusy = false;');
-  const gbCode = sigCode + cut('async function gbPost(offerId, manual)', 'RENDER.gbroadcast =');
-  const postCode = sigCode + cut('async function postOffer(manual)', 'async function sendToJidOn(');
+  const helperCode = cut('function sendAttachmentKind(', 'async function sendErrorReport(');
+  const gbCode = sigCode + helperCode + cut('async function gbPost(offerId, manual)', 'RENDER.gbroadcast =');
+  const postCode = sigCode + helperCode + cut('async function postOffer(manual)', 'async function sendToJidOn(');
   async function runGb() {
     let db = { accId: 'a', groups: {}, offers: [{ id: 'o', text: 'x', labelIds: [], mode: 'once', nextRun: 1 }], logs: [] };
     let locked = false; const sent = [];
