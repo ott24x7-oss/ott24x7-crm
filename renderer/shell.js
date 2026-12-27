@@ -135,6 +135,7 @@
   let pal = null;
   function closePalette() { if (!pal) return; const prev = pal.prev; pal.scrim.remove(); pal = null; try { prev && prev.focus(); } catch (_) {} }
   function openPalette() {
+    if (licLocked) return;
     if (pal) return closePalette();
     const items = [
       ...FEATURES.filter((f) => f.id).map((f) => ({ name: f.name, icon: f.icon, hint: f.id === 'home' ? 'Dashboard' : ({ sell: 'Sell', reply: 'Reply', manage: 'Manage' })[railGroupOf(f.id)] || 'Tools', run: () => openFeature(f) })),
@@ -187,6 +188,7 @@
   window.openPalette = openPalette; window.closePalette = closePalette;
 
   document.addEventListener('keydown', (e) => {
+    if (licLocked) return;
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
       if (document.getElementById('app')?.classList.contains('hidden')) return;
       e.preventDefault(); e.stopPropagation(); openPalette();

@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('ott', {
   licenseActivate: (key) => ipcRenderer.invoke('license:activate', key),
   licenseValidate: (key) => ipcRenderer.invoke('license:validate', key),
   licenseTrial: () => ipcRenderer.invoke('license:trial'),
+  setLicenseLock: (locked) => ipcRenderer.invoke('license:lock', !!locked),
   commentflowStatus: () => ipcRenderer.invoke('commentflow:status'),
   commentflowConnect: (key) => ipcRenderer.invoke('commentflow:connect', key),
   commentflowTest: () => ipcRenderer.invoke('commentflow:test'),
